@@ -1,14 +1,14 @@
-# Booru3DS (SFW)
+# BooruOunce (SFW)
 
 <p align="center">
-  <img src="assets/thumb.png" alt="Booru3DS banner" width="640"/>
+  <img src="assets/thumb.png" alt="BooruOunce banner" width="640"/>
 </p>
 
 
-A booru image board browser for the **Nintendo 3DS**, written in C with
+A booru image board browser for the **Nintendo Switch 2** for KaiHEN users written in C with
 citro2d/citro3d. Browse Safebooru or Konachan, view images on the top
 screen, and save full-size originals to your SD card — or install them
-straight into the Nintendo 3DS Camera app.
+straight into the Nintendo Switch 2 Album.
 
 ## Features
 
