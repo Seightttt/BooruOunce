@@ -5,7 +5,7 @@
 </p>
 
 A booru image board browser for the **Nintendo Switch 2**, written in C++ for
-[kaiHEN](https://github.com/kaiHEN-dev) homebrew. Browse Safebooru or
+[kaiHEN](https://github.com/ouncebrew/kaihen) homebrew. Browse Safebooru or
 Konachan, pick posts from a thumbnail grid, view them full size, and save
 the original to your SD card — or straight into the **Nintendo Switch 2
 system album**.
