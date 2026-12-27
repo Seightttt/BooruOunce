@@ -1,17 +1,20 @@
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
+// sdata.cpp - key=value settings file on the SD card.
+
+#include "sdata.hpp"
+#include "net.hpp" // PV_COUNT for the provider clamp
+
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
 #include <sys/stat.h>
 
-#include "sdata.h"
-
-#define SDATA_PATH "sdmc:/3ds/booru/save.dat"
+#define SDATA_PATH "sdmc:/switch/booruounce/save.dat"
 #define SDATA_TAGS 128
 
 static struct
 {
     int provider;
-    bool camwarn;
+    bool albumwarn;
     int hist_n;
     char hist[SDATA_HIST_MAX][SDATA_TAGS];
 } s;
@@ -22,7 +25,7 @@ void sdata_load(void)
 {
     memset(&s, 0, sizeof(s));
 
-    FILE *f = fopen(SDATA_PATH, "r");
+    FILE* f = fopen(SDATA_PATH, "r");
     if (!f)
         return;
 
@@ -31,8 +34,8 @@ void sdata_load(void)
         line[strcspn(line, "\r\n")] = 0;
         if (!strncmp(line, "provider=", 9)) {
             s.provider = atoi(line + 9);
-        } else if (!strncmp(line, "camwarn=", 8)) {
-            s.camwarn = atoi(line + 8) != 0;
+        } else if (!strncmp(line, "albumwarn=", 10)) {
+            s.albumwarn = atoi(line + 10) != 0;
         } else if (!strncmp(line, "hist=", 5) && s.hist_n < SDATA_HIST_MAX) {
             /* skip blank entries: an empty row is not a search */
             if (!line[5])
@@ -48,7 +51,7 @@ void sdata_load(void)
     fclose(f);
 
     /* clamp to a valid provider index (crash-proof against corrupt saves) */
-    if (s.provider < 0 || s.provider >= 2)
+    if (s.provider < 0 || s.provider >= PV_COUNT)
         s.provider = 0;
 }
 
@@ -58,14 +61,14 @@ void sdata_pump(void)
         return;
     s_dirty = false;
 
-    mkdir("sdmc:/3ds", 0777);
-    mkdir("sdmc:/3ds/booru", 0777);
+    mkdir("sdmc:/switch", 0777);
+    mkdir("sdmc:/switch/booruounce", 0777);
 
-    FILE *f = fopen(SDATA_PATH, "w");
+    FILE* f = fopen(SDATA_PATH, "w");
     if (!f)
         return; /* no SD: settings are best-effort, do not spin on it */
     fprintf(f, "provider=%d\n", s.provider);
-    fprintf(f, "camwarn=%d\n", s.camwarn ? 1 : 0);
+    fprintf(f, "albumwarn=%d\n", s.albumwarn ? 1 : 0);
     for (int i = 0; i < s.hist_n; i++)
         fprintf(f, "hist=%s\n", s.hist[i]);
     fclose(f);
@@ -76,16 +79,16 @@ void sdata_exit(void)
     sdata_pump();
 }
 
-bool sdata_cam_warn(void)
+bool sdata_album_warn(void)
 {
-    return s.camwarn;
+    return s.albumwarn;
 }
 
-void sdata_set_cam_warn(void)
+void sdata_set_album_warn(void)
 {
-    if (s.camwarn)
+    if (s.albumwarn)
         return;
-    s.camwarn = true;
+    s.albumwarn = true;
     s_dirty = true;
 }
 
@@ -107,14 +110,14 @@ int sdata_hist_count(void)
     return s.hist_n;
 }
 
-const char *sdata_hist_get(int i)
+const char* sdata_hist_get(int i)
 {
     if (i < 0 || i >= s.hist_n)
-        return NULL;
+        return nullptr;
     return s.hist[i];
 }
 
-void sdata_hist_push(const char *tags)
+void sdata_hist_push(const char* tags)
 {
     if (!tags || !tags[0])
         return;

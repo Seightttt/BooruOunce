@@ -4,73 +4,105 @@
   <img src="assets/thumb.png" alt="BooruOunce banner" width="640"/>
 </p>
 
+A booru image board browser for the **Nintendo Switch 2**, written in C++ for
+[kaiHEN](https://github.com/kaiHEN-dev) homebrew. Browse Safebooru or
+Konachan, pick posts from a thumbnail grid, view them full size, and save
+the original to your SD card — or straight into the **Nintendo Switch 2
+system album**.
 
-A booru image board browser for the **Nintendo Switch 2** for KaiHEN users written in C with
-citro2d/citro3d. Browse Safebooru or Konachan, view images on the top
-screen, and save full-size originals to your SD card — or install them
-straight into the Nintendo Switch 2 Album.
+This is a port of [Booru3DS](https://github.com/Misakii-P/Booru3DS) by
+Misakii-P (MIT), rebuilt for Switch 2: the whole UI is software-rendered
+into the default framebuffer, the network stack is mbedTLS over BSD sockets
+(one worker thread per transfer), and the 3DS camera trick is replaced by
+the system album API (`caps:su`).
 
 ## Features
 
 - **Two image boards** — switch between `safebooru.org` and `konachan.net`
-  with `SELECT` (both SFW).
-- **Explore images** — Browse up to 100 recently-added images from a tag;
-  D-Pad / L / R / touch to navigate.
-- **Full-size viewer** — the selected post renders large on the top screen,
-  first from the thumbnail cache, then sharpened when the full preview
-  arrives.
-- **Save to SD** (`A` -> `A`) — streams the original file to
-  `sdmc:/3ds/booru/` with no size limit (nothing large is ever held in RAM).
-- **Install to 3DS Camera** (`A` -> `X`) — converts any downloaded image
-  into a photo the Nintendo 3DS Camera app displays natively, complete
-  with EXIF timestamps.
-- **Search history** — Up to 8 queries can be saved on the search history.
-  these remain on next boot, and can be opened anytime with Y
+  with `MINUS` or the site button (both SFW).
+- **Tag search** — an on-screen QWERTY keyboard (homebrew has no system
+  keyboard), up to 100 posts per query.
+- **Browse** — 3×4 thumbnail grid beside a large letterboxed view; D-pad,
+  left stick, L/R or touch to navigate.
+- **Save to SD** (`A` → SD card) — streams the untouched original to
+  `sdmc:/switch/booruounce/` with no size limit (nothing large is ever
+  held in RAM).
+- **Save to album** (`A` → system album) — the original is letterboxed onto
+  a 1280×720 canvas and added to the system album via `caps:su`, with the
+  source URL embedded in the album entry's user data so every photo can be
+  traced back to its post.
+- **Search history** — up to 8 queries persist on the SD card and can be
+  reopened anytime with `Y` or the history button.
+- **Touch** — every button, thumbnail and overlay is tappable; coordinates
+  map 1:1 to the 1280×720 screen.
 
 ## Controls
 
 | Button | Action |
 | ------ | ------ |
-| A | Open save prompt (in grid) / confirm "save to booru folder" |
-| X | Search (also: tap search bar) / confirm "install to camera" |
-| B | Back to title screen / cancel prompt |
-| SELECT | Switch board (safebooru.org <-> konachan.net) |
-| L / R | Previous / next page |
-| D-Pad | Move selection |
-| START | Exit |
+| A | Open save prompt / confirm "save to SD" / GO in keyboard |
+| X | Open keyboard (search) / confirm "save to album" |
+| B | Clear tags + front page / cancel prompt / close overlays |
 | Y | Search history |
+| MINUS | Switch board (safebooru.org ↔ konachan.net) |
+| PLUS | Exit |
+| D-Pad | Move selection (±1 / ±3) |
+| Left stick | Analog selection (dominant axis) |
+| L / R | Previous / next page |
+| Touch | Tap buttons, thumbnails, history rows |
 
 ## Building
 
-Requires [devkitARM](https://devkitpro.org/) with libctru, citro2d,
-citro3d, and turbojpeg from portlibs:
+Requires devkitPro with the Switch 2 toolchain: **libounce** (from the
+kaiHEN `ounce-devkit` repo) and **mbedTLS** from the Switch portlibs
+(`switch-mbedtls`):
 
 ```sh
-pacman -S 3ds-libctru 3ds-citro2d 3ds-citro3d 3ds-libjpeg-turbo
+export DEVKITPRO=/opt/devkitpro
 make
 ```
 
-`stb_image.h` is vendored in `source/`; everything else is standard
-devkitPro toolchain. Output is `booru3ds.3dsx` — run it with your favourite
-homebrew launcher.
+Output is `booruounce.nro` — copy it to `/switch/` on the SD card and
+launch it from the homebrew menu. `stb_image.h` is vendored in `source/`;
+everything else is standard devkitPro toolchain.
 
-## Camera install caveats
+## Album caveats
 
-The Nintendo 3DS Camera app was never meant to accept foreign photos, so a
-few quirks apply. The 3DS Camera implementation is based on [SCR2JPG](https://github.com/Adrix12team/SCR2JPG)
+Homebrew cannot write arbitrary files into the album, so album saves go
+through `caps:su` (the same service the system screenshot button uses):
+
+- The image is scaled to fit and letterboxed onto a 1280×720 canvas.
+- The source URL is stored in the album entry's user data (not visible in
+  the album UI, but recoverable from the save data).
+- The first album save of an install shows a one-time notice explaining
+  this; the flag persists in `sdmc:/switch/booruounce/save.dat`.
+
+## No audio
+
+The 3DS original had BGM and SFX. This port ships without audio in v1 —
+the romfs audio assets and the audio modules were dropped rather than
+ported.
 
 ## Two different providers
 
-That way, if one API falls or becomes outdated, the other serves as a backup.
-In this case, Konachan is the backup, as it holds less images than Safebooru.
+That way, if one API falls or becomes outdated, the other serves as a
+backup. In this case, Konachan is the backup, as it holds less images than
+Safebooru.
 
-NO PLAN IS MADE TO SUPPORT OTHER PROVIDERS. We plan to keep this app fully SFW
-in order to comply with Universal-DB's guidelines. If you want to fork the repo 
-and add your own provider support; you're free to do so.
+NO PLAN IS MADE TO SUPPORT OTHER PROVIDERS. We plan to keep this app fully
+SFW in order to comply with Universal-DB's guidelines. If you want to fork
+the repo and add your own provider support; you're free to do so.
 
 ## Credits
 
-- [SCR2JPG](https://github.com/Adrix12team/SCR2JPG) — reference for the
-  DCIM conventions that make the camera accept imported photos.
-- [stb_image](https://github.com/nothings/stb) — PNG/BMP decoding.
-- devkitPro, libctru, citro2d/citro3d, libjpeg-turbo, cURL/mbedTLS.
+- [Booru3DS](https://github.com/Misakii-P/Booru3DS) by Misakii-P — the
+  original 3DS app this port is based on (MIT).
+- [stb_image](https://github.com/nothings/stb) — JPEG/PNG/BMP decoding.
+- [mbedTLS](https://github.com/Mbed-TLS/mbedtls) — TLS for the Switch 2
+  network stack.
+- devkitPro, libounce/kaiHEN, libnx-style runtime.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright stays with Misakii-P as the
+original author; the Switch 2 port derives from that codebase.

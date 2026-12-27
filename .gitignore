@@ -1,11 +1,9 @@
 # build artifacts
 build/
-*.3dsx
-*.cia
 *.elf
-*.smdh
+*.nro
+*.nacp
 *.map
-*.t3x
 *.d
 *.o
 
@@ -15,9 +13,3 @@ build/
 
 # release artifacts
 builds/
-
-# generated graphics headers leaked to root
-/konachanbg.h
-/topscreenbg.h
-/topsearch.h
-/cam_test.jpg

@@ -1,22 +1,14 @@
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
+// posts.cpp - minimal string-aware JSON scanner for the two booru APIs.
 
-#include "posts.h"
+#include "posts.hpp"
+
+#include <cstdlib>
+#include <cstring>
 
 Post posts[MAX_POSTS];
 int post_count = 0;
 
-/* ------------------------------------------------------------------ */
-/* minimal string-aware JSON scanner                                  */
-/*                                                                     */
-/* Both APIs return brace-delimited objects, so we do not need a full   */
-/* parser - but we do need to know which braces live inside string      */
-/* literals. Tag lists routinely contain '{' and '}', and cutting an    */
-/* object short at the first one silently drops every field after it.   */
-/* ------------------------------------------------------------------ */
-
-static const char *skip_ws(const char *p)
+static const char* skip_ws(const char* p)
 {
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
         p++;
@@ -26,7 +18,7 @@ static const char *skip_ws(const char *p)
 /* Copy the string literal starting at p (which must point at '"') into
    out, unescaping the handful of escapes these APIs emit. Returns a
    pointer just past the closing quote. Pass out == NULL to skip. */
-static const char *jstr(const char *p, char *out, int outsz)
+static const char* jstr(const char* p, char* out, int outsz)
 {
     if (*p != '"') {
         if (out && outsz > 0)
@@ -56,7 +48,7 @@ static const char *jstr(const char *p, char *out, int outsz)
 }
 
 /* Advance past one JSON value of any type. */
-static const char *jskip(const char *p)
+static const char* jskip(const char* p)
 {
     p = skip_ws(p);
     if (*p == '"')
@@ -89,7 +81,7 @@ static const char *jskip(const char *p)
    bare number while konachan omits the field entirely. Accepting only
    quoted strings would leave the cursor parked on a number, and the next
    key check would then abort the whole object. */
-static const char *jval(const char *p, char *out, int outsz)
+static const char* jval(const char* p, char* out, int outsz)
 {
     p = skip_ws(p);
     if (*p == '"')
@@ -109,7 +101,7 @@ static const char *jval(const char *p, char *out, int outsz)
 
 /* JSON boolean. Both providers send it bare, but accept a quoted form
    too rather than silently treating "true" as false. */
-static const char *jbool(const char *p, bool *out)
+static const char* jbool(const char* p, bool* out)
 {
     char tmp[8];
     p = jval(p, tmp, sizeof(tmp));
@@ -118,7 +110,7 @@ static const char *jbool(const char *p, bool *out)
 }
 
 /* id field: quoted on some providers, bare on others */
-static const char *juint(const char *p, unsigned int *out)
+static const char* juint(const char* p, unsigned int* out)
 {
     char tmp[24];
     p = jval(p, tmp, sizeof(tmp));
@@ -128,7 +120,7 @@ static const char *juint(const char *p, unsigned int *out)
 
 /* Parse the object at ob into post. Returns a pointer past its closing
    brace, or ob itself if there is no object there. */
-static const char *parse_object(const char *ob, Post *post)
+static const char* parse_object(const char* ob, Post* post)
 {
     memset(post, 0, sizeof(*post));
     post->sample_ok = true; /* only an explicit false demotes it */
@@ -136,7 +128,7 @@ static const char *parse_object(const char *ob, Post *post)
         return ob;
     ob++;
 
-    const char *p = ob;
+    const char* p = ob;
     for (;;) {
         p = skip_ws(p);
         if (*p == '}')
@@ -155,7 +147,7 @@ static const char *parse_object(const char *ob, Post *post)
         p = skip_ws(p);
         if (*p != ':')
             return p;
-        p++;          /* step over the ':' onto the value */
+        p++; /* step over the ':' onto the value */
         p = skip_ws(p);
 
         if (!strcmp(key, "id")) p = juint(p, &post->id);
@@ -170,18 +162,18 @@ static const char *parse_object(const char *ob, Post *post)
     }
 }
 
-int parse_posts(char *json)
+int parse_posts(char* json)
 {
     post_count = 0;
-    const char *p = json;
+    const char* p = json;
     Post tmp;
 
     while (*p && post_count < MAX_POSTS) {
-        const char *ob = strchr(p, '{');
+        const char* ob = strchr(p, '{');
         if (!ob)
             break;
 
-        const char *end = parse_object(ob, &tmp);
+        const char* end = parse_object(ob, &tmp);
         if (end <= ob) { /* unreadable: step past this brace and retry */
             p = ob + 1;
             continue;
