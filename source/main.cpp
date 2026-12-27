@@ -88,13 +88,19 @@ static void do_search(void)
 }
 
 /* Tag input: the system software keyboard (swkbd applet) is the primary on
-   Switch 2 - real IME, gamepad navigation, paste. swkbdShow blocks until
-   the user decides and closes the applet itself; any non-zero result (user
-   cancel, or the applet refusing to launch under e.g. Chlorine) falls back
-   to the built-in on-screen keyboard, which is always available. */
+   Switch 2 - real IME, gamepad navigation, paste. swkbdCreate initializes the
+   configuration; swkbdShow blocks until the user decides and closes the
+   applet holder itself; swkbdClose releases the configuration resources. Any
+   non-zero result falls back to the built-in on-screen keyboard. */
 static void open_keyboard(void)
 {
     SwkbdConfig kbd;
+    Result rc = swkbdCreate(&kbd, 0);
+    if (R_FAILED(rc)) {
+        g_kbd_open = true;
+        return;
+    }
+
     swkbdConfigMakePresetDefault(&kbd);
     swkbdConfigSetHeaderText(&kbd, "BooruOunce search");
     swkbdConfigSetGuideText(&kbd, "tag1 tag2 ...");
@@ -102,11 +108,12 @@ static void open_keyboard(void)
     swkbdConfigSetStringLenMax(&kbd, 127);
     swkbdConfigSetOkButtonText(&kbd, "Search");
 
-    char out[128];
-    Result rc = swkbdShow(&kbd, out, sizeof(out));
+    /* The limit is in UTF-16 code units; UTF-8 can use three bytes per unit. */
+    char out[3 * 127 + 4] = {0};
+    rc = swkbdShow(&kbd, out, sizeof(out));
+    swkbdClose(&kbd);
     if (rc == 0) {
-        strncpy(current_tags, out, sizeof(current_tags) - 1);
-        current_tags[sizeof(current_tags) - 1] = 0;
+        snprintf(current_tags, sizeof(current_tags), "%s", out);
         do_search();
     } else {
         g_kbd_open = true;
@@ -146,6 +153,17 @@ static void search_pump(void)
     char err[128];
     snprintf(err, sizeof(err), "%s", dl_err(s_search_dl));
     const uint8_t* buf = dl_buf(s_search_dl);
+
+    /* dl_abort frees the download buffer. Copy the response while it is still
+       alive; parse_posts needs a NUL-terminated C string. */
+    char* json = nullptr;
+    if (r == DL_DONE && code == 200 && sz > 0) {
+        json = (char*)malloc(sz + 1);
+        if (json) {
+            memcpy(json, buf, sz);
+            json[sz] = 0;
+        }
+    }
     dl_abort(s_search_dl);
     s_search_dl = nullptr;
 
@@ -162,17 +180,11 @@ static void search_pump(void)
         g_searching = false;
         return;
     }
-
-    /* parse_posts scans a C string and the dl buffer is not
-       NUL-terminated, so hand it a copy */
-    char* json = (char*)malloc(sz + 1);
     if (!json) {
         g_searching = false;
         snprintf(g_status, sizeof(g_status), "out of memory");
         return;
     }
-    memcpy(json, buf, sz);
-    json[sz] = 0;
     parse_posts(json);
     free(json);
 

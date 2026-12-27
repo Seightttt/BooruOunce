@@ -55,20 +55,15 @@
 #define DL_IDLE_TIMEOUT_MS    30000 /* mirrors CURLOPT_LOW_SPEED_* (30 s)   */
 #define DL_POLL_SLICE_MS      100   /* cancel latency bound                 */
 #define DL_MAX_REDIRECTS      5     /* mirrors CURLOPT_MAXREDIRS            */
-#define DL_ZOMBIE_MAX         32    /* max concurrently reaped transfers    */
 
 /* svcGetSystemTick() runs at 1 MHz on Switch (1 tick = 1 us) */
 #define MS2TICKS(ms) ((uint64_t)(ms) * 1000ULL)
 
 /* Main-thread stall watchdog: a transfer that moves no bytes for this long
-   is abandoned with DL_TIMEOUT. Covers the one worker call we cannot bound
-   from the inside - getaddrinfo, which can sit in sfdnsres IPC forever on a
-   dead DNS server (the worker's own idle timeout never gets a chance). */
+   is cancelled and abandoned with DL_TIMEOUT. The worker publishes its DNS
+   cancel handle around getaddrinfo(), so even a dead DNS server can be
+   stopped instead of leaving an unkillable IPC call behind. */
 #define DL_STALL_MS       60000
-/* Bounded waits so nothing can freeze the UI: reaper list full, and the
-   net_exit drain before socketExit(). */
-#define DL_ZOMBIE_WAIT_MS 5000
-#define DL_EXIT_DRAIN_MS  10000
 
 const Provider g_providers[PV_COUNT] = {
     { "safebooru.org", "safebooru.org" },
@@ -103,10 +98,10 @@ struct dl_s
 {
     std::atomic<int> state;  /* ST_*; worker writes, main reads via dl_pump */
     std::atomic<int> cancel; /* main -> worker: stop at the next check      */
+    std::atomic<uint32_t> dns_cancel; /* published getaddrinfo cancel handle */
 
     /* svc tick of the worker's last successful I/O; the dl_pump stall
-       watchdog compares it against now to spot transfers stuck in an
-       unkillable call (getaddrinfo) */
+       watchdog compares it against now to spot a transfer stuck in DNS */
     std::atomic<uint64_t> last_tick;
 
     long code;        /* final HTTP status; written before state goes non-zero */
@@ -120,15 +115,25 @@ struct dl_s
     uint32_t off;     /* first unconsumed byte                                 */
 
     Thread thread;
+    dl_t* next_worker; /* every started transfer, active or reaping */
 };
 
-static dl_t* s_zombies[DL_ZOMBIE_MAX];
-static int s_zombie_count = 0;
+/* Unlike a fixed reaper queue, this list also contains active transfers. It
+   therefore gives net_exit a complete set to cancel and join before socketExit. */
+static dl_t* s_workers = nullptr;
 static bool s_net_inited = false;
 static bool s_csrng_inited = false;
 
 static void free_dl(dl_t* d)
 {
+    dl_t** link = &s_workers;
+    while (*link) {
+        if (*link == d) {
+            *link = d->next_worker;
+            break;
+        }
+        link = &(*link)->next_worker;
+    }
     free(d->buf);
     free(d);
 }
@@ -619,6 +624,23 @@ static void fail_stream(dl_t* d, stream_t* s, long code)
         fail(d, code, "network error");
 }
 
+/* resolver cancel handles are thread-local: the worker publishes the handle
+   it obtained immediately before getaddrinfo(), and the cancelling thread
+   cancels that handle. If cancellation won the publication race, the worker
+   does the cancellation itself before entering getaddrinfo(). */
+static void request_dns_cancel(dl_t* d)
+{
+    uint32_t handle = d->dns_cancel.load(std::memory_order_acquire);
+    if (handle != 0)
+        resolverCancel(handle);
+}
+
+static void cancel_worker(dl_t* d)
+{
+    d->cancel.store(1, std::memory_order_release);
+    request_dns_cancel(d);
+}
+
 enum { ATT_OK, ATT_REDIRECT, ATT_FAIL };
 
 /* One connect -> request -> response attempt. On success the dl_t is put
@@ -643,6 +665,8 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     bool connected = false;
     uint32_t waited = 0;
     int cr;
+    uint32_t dns_handle;
+    int gai;
 
     tls_ctx_t tc;
     conn_t c;
@@ -657,10 +681,37 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     location[0] = 0;
 
     /* --- DNS --- */
+    if (d->cancel.load(std::memory_order_acquire)) {
+        fail(d, 0, "cancelled");
+        return ATT_FAIL;
+    }
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(cur->host, cur->port, &hints, &ai) != 0 || !ai) {
+
+    /* getaddrinfo() consumes the current thread's resolver handle and clears
+       it on return. Publish our copy for cancel_worker(), and cover the case
+       where cancellation happened just before the handle was published. */
+    dns_handle = resolverGetCancelHandle();
+    if (dns_handle == 0) {
+        fail(d, 0, "DNS lookup failed");
+        return ATT_FAIL;
+    }
+    d->dns_cancel.store(dns_handle, std::memory_order_release);
+    if (d->cancel.load(std::memory_order_acquire))
+        request_dns_cancel(d);
+
+    gai = getaddrinfo(cur->host, cur->port, &hints, &ai);
+    d->dns_cancel.store(0, std::memory_order_release);
+    if (d->cancel.load(std::memory_order_acquire)) {
+        if (ai)
+            freeaddrinfo(ai);
+        fail(d, 0, "cancelled");
+        return ATT_FAIL;
+    }
+    if (gai != 0 || !ai) {
+        if (ai)
+            freeaddrinfo(ai);
         fail(d, 0, "DNS lookup failed");
         return ATT_FAIL;
     }
@@ -983,62 +1034,50 @@ dl_t* dl_start(const char* url, bool gzip)
         return NULL;
     d->state.store(ST_RUNNING);
     d->cancel.store(0);
+    d->dns_cancel.store(0);
     mutexInit(&d->lock);
     snprintf(d->url, sizeof(d->url), "%s", url);
     d->last_tick.store(svcGetSystemTick());
 
-    if (threadCreate(&d->thread, worker_entry, d, NULL, 0x40000, 0x28, -2) != 0) {
-        free(d);
+    Result rc = threadCreate(&d->thread, worker_entry, d, NULL, 0x40000, 0x28, -2);
+    if (R_FAILED(rc)) {
+        free_dl(d);
         return NULL;
     }
+    rc = threadStart(&d->thread);
+    if (R_FAILED(rc)) {
+        threadClose(&d->thread);
+        free_dl(d);
+        return NULL;
+    }
+    d->next_worker = s_workers;
+    s_workers = d;
     return d;
 }
 
-/* Reap finished/cancelled background transfers. Call once per frame. */
+/* Reap cancelled transfers whose workers have finished. Every started worker
+   remains in s_workers until this point, so there is no fixed reaper capacity
+   and no transfer can silently escape shutdown tracking. */
 void net_pump(void)
 {
-    for (int i = 0; i < s_zombie_count;) {
-        dl_t* d = s_zombies[i];
-        if (d->state.load() == ST_RUNNING) {
-            i++;
-            continue;
-        }
-        threadWaitForExit(&d->thread);
-        threadClose(&d->thread);
-        free_dl(d);
-        s_zombies[i] = s_zombies[--s_zombie_count];
-    }
-}
-
-/* Hand a still-running dl_t to the background reaper: ask the worker to
-   stop and queue it for net_pump. Never frees - until net_pump reaps it the
-   worker owns the dl_t, so the caller must drop its pointer. The wait for a
-   free reaper slot is bounded: a transfer stuck in an unkillable call
-   (getaddrinfo) is leaked rather than allowed to freeze the caller. */
-static void zombify(dl_t* d)
-{
-    d->cancel.store(1);
-    if (s_zombie_count < DL_ZOMBIE_MAX) {
-        s_zombies[s_zombie_count++] = d;
-        return;
-    }
-    uint64_t t0 = svcGetSystemTick();
-    for (;;) {
-        net_pump();
-        if (d->state.load() != ST_RUNNING) {
+    dl_t* d = s_workers;
+    while (d) {
+        dl_t* next = d->next_worker;
+        if (d->cancel.load(std::memory_order_acquire) &&
+            d->state.load(std::memory_order_acquire) != ST_RUNNING) {
             threadWaitForExit(&d->thread);
             threadClose(&d->thread);
             free_dl(d);
-            return;
         }
-        if (s_zombie_count < DL_ZOMBIE_MAX) {
-            s_zombies[s_zombie_count++] = d;
-            return;
-        }
-        if (svcGetSystemTick() - t0 > MS2TICKS(DL_ZOMBIE_WAIT_MS))
-            return; /* leak: the worker still owns d */
-        svcSleepThread(1000000LL); /* 1 ms */
+        d = next;
     }
+}
+
+/* Ask a still-running dl_t to stop. The worker owns it until net_pump or
+   net_exit reaps it, so the caller must drop its pointer. */
+static void zombify(dl_t* d)
+{
+    cancel_worker(d);
 }
 
 int dl_pump(dl_t* d)
@@ -1048,11 +1087,10 @@ int dl_pump(dl_t* d)
     net_pump();
     int st = d->state.load();
     if (st == ST_RUNNING) {
-        /* Stall watchdog: the worker's own idle timeout covers the socket,
-           but getaddrinfo has no bound we control. When no byte has moved
-           for DL_STALL_MS the transfer is cancelled and handed to the
-           reaper; the caller gets DL_TIMEOUT and must NOT touch the dl_t
-           again (the worker still owns it until net_pump reaps it). */
+        /* Stall watchdog: the worker's own idle timeout covers the socket.
+           If no byte has moved for DL_STALL_MS, cancel the transfer (including
+           an in-flight getaddrinfo) and hand it to the reaper; the caller gets
+           DL_TIMEOUT and must NOT touch the dl_t again. */
         if (svcGetSystemTick() -
                 d->last_tick.load(std::memory_order_relaxed) >
             MS2TICKS(DL_STALL_MS)) {
@@ -1070,7 +1108,7 @@ const uint8_t* dl_buf(const dl_t* d)
 {
     /* only call once dl_pump reported a terminal state (see net.hpp);
        off is written by the main thread alone, size by the worker alone */
-    return d ? d->buf + d->off : NULL;
+    return d && d->buf ? d->buf + d->off : NULL;
 }
 
 uint32_t dl_size(const dl_t* d)
@@ -1183,29 +1221,21 @@ void net_exit(void)
 {
     if (!s_net_inited)
         return;
-    /* Every dl_t must have been aborted before this point, so any worker
-       still alive sits in the reaper list. Cancel them all, then wait for
-       each to actually exit before socketExit() pulls the BSD layer out
-       from under it - a worker touching sockets after that is the race
-       that crashed the app on PLUS. The wait is bounded: a worker stuck in
-       getaddrinfo cannot be stopped, and leaking it beats hanging the exit
-       (it is parked in sfdnsres IPC, not in the socket layer). */
-    for (int i = 0; i < s_zombie_count; i++)
-        s_zombies[i]->cancel.store(1);
 
-    uint64_t t0 = svcGetSystemTick();
-    for (int i = 0; i < s_zombie_count;) {
-        dl_t* d = s_zombies[i];
-        if (d->state.load() == ST_RUNNING) {
-            if (svcGetSystemTick() - t0 > MS2TICKS(DL_EXIT_DRAIN_MS))
-                break; /* give up on the stragglers; they leak */
-            svcSleepThread(1000000LL);
-            continue;
-        }
+    /* Cancel every worker, including transfers whose callers dropped their
+       pointers after DL_TIMEOUT. Then join and close every thread before
+       socketExit(): no worker may still touch the BSD or resolver services
+       during teardown. DNS cancellation and the socket poll slices bound the
+       workers' stop latency; a bounded wait that leaves them alive is unsafe. */
+    for (dl_t* d = s_workers; d; d = d->next_worker)
+        cancel_worker(d);
+
+    while (s_workers) {
+        dl_t* d = s_workers;
+        cancel_worker(d); /* also cover a DNS handle published after the pass */
         threadWaitForExit(&d->thread);
         threadClose(&d->thread);
         free_dl(d);
-        s_zombies[i] = s_zombies[--s_zombie_count];
     }
 
     socketExit();
