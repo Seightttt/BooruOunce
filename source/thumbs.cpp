@@ -282,6 +282,16 @@ void thumbs_update(int cursor)
         if (s->st != T_ACTIVE || !s->dl)
             continue;
         int r = dl_pump(s->dl);
+        if (r == DL_TIMEOUT) {
+            /* The reaper owns the dl now; drop the slot without touching
+               it. The retry counter keeps a dead host from re-filling the
+               queue forever. */
+            s->dl = nullptr;
+            s->st = T_FAIL;
+            s->stamp = platform_now_ms();
+            s->tries++;
+            continue;
+        }
         if (r == DL_ERR) {
             dl_abort(s->dl);
             s->dl = nullptr;

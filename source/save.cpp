@@ -273,9 +273,12 @@ void save_pump(void)
     int r = dl_pump(s.dl);
 
     /* stream what has landed to the staged file so huge originals never
-       grow the heap: the dl buffer stays at roughly one chunk */
-    if (s.fp) {
-        uint8_t scratch[64 * 1024];
+       grow the heap: the dl buffer stays at roughly one chunk. Skipped on
+       DL_TIMEOUT - the reaper owns the dl then, and draining it would be
+       pointless anyway. The scratch stays small: this frame runs on the
+       main thread's stack. */
+    if (s.fp && r != DL_TIMEOUT) {
+        uint8_t scratch[16 * 1024];
         uint32_t n;
         while ((n = dl_read(s.dl, scratch, sizeof(scratch))) > 0) {
             if (fwrite(scratch, 1, n, s.fp) != n) {
@@ -317,6 +320,19 @@ void save_pump(void)
     } else if (r == DL_ERR) {
         set_err(dl_err(s.dl));
         finish(false); /* remove partial file */
+        s.st = SAVE_ERR;
+        mark_done();
+    } else if (r == DL_TIMEOUT) {
+        /* The reaper owns the dl now, and finish() would dl_abort it - so
+           close the file and clean up by hand instead. */
+        if (s.fp) {
+            fclose(s.fp);
+            s.fp = nullptr;
+        }
+        s.dl = nullptr;
+        if (s.path[0])
+            remove(s.path);
+        set_err("download timed out");
         s.st = SAVE_ERR;
         mark_done();
     }

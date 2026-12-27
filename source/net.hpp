@@ -41,7 +41,7 @@ const char* provider_name(void);
 
 //--- incremental downloader ----------------------------------------------------
 
-enum { DL_MORE, DL_DONE, DL_ERR };
+enum { DL_MORE, DL_DONE, DL_ERR, DL_TIMEOUT };
 
 typedef struct dl_s dl_t;
 
@@ -51,7 +51,10 @@ typedef struct dl_s dl_t;
 dl_t* dl_start(const char* url, bool gzip);
 
 /* Pump state; returns DL_MORE while the worker runs, DL_DONE/DL_ERR once
-   it finished. Safe to call every frame. */
+   it finished, DL_TIMEOUT if the transfer moved no bytes for 60 s (the
+   dl_pump watchdog then hands it to the reaper - after DL_TIMEOUT the dl_t
+   must NOT be touched again, only the pointer dropped). Safe to call every
+   frame. */
 int dl_pump(dl_t* d);
 
 /* Contiguous view of everything received so far. Only call after dl_pump
@@ -71,7 +74,9 @@ void dl_consume(dl_t* d, uint32_t n);
 
 /* Cancel and free. If the worker is still running it is asked to stop and
    reaped in the background (net_pump); the dl_t stays alive until then, so
-   the pointer must not be used after this call. */
+   the pointer must not be used after this call. The wait for a free reaper
+   slot is bounded - a transfer stuck in an unkillable call is leaked rather
+   than allowed to block the caller. */
 void dl_abort(dl_t* d);
 
 /* Reap finished/cancelled background transfers. Call once per frame. */
@@ -82,8 +87,9 @@ const char* dl_err(const dl_t* d); /* failure reason, "" if none */
 
 //--- lifecycle ----------------------------------------------------------------
 
-void net_init(void); /* starts the TLS service + context; call before dl_start */
-void net_exit(void); /* after every dl_t has been aborted */
+void net_init(void); /* starts sockets + the csrng TRNG; call before dl_start */
+void net_exit(void); /* after every dl_t has been aborted; drains any worker
+                        still alive before tearing sockets down */
 
 /* percent-encode for tag strings; unreserved chars pass through */
 void url_encode(const char* in, char* out, int outsz);

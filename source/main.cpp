@@ -87,6 +87,32 @@ static void do_search(void)
     }
 }
 
+/* Tag input: the system software keyboard (swkbd applet) is the primary on
+   Switch 2 - real IME, gamepad navigation, paste. swkbdShow blocks until
+   the user decides and closes the applet itself; any non-zero result (user
+   cancel, or the applet refusing to launch under e.g. Chlorine) falls back
+   to the built-in on-screen keyboard, which is always available. */
+static void open_keyboard(void)
+{
+    SwkbdConfig kbd;
+    swkbdConfigMakePresetDefault(&kbd);
+    swkbdConfigSetHeaderText(&kbd, "BooruOunce search");
+    swkbdConfigSetGuideText(&kbd, "tag1 tag2 ...");
+    swkbdConfigSetInitialText(&kbd, current_tags);
+    swkbdConfigSetStringLenMax(&kbd, 127);
+    swkbdConfigSetOkButtonText(&kbd, "Search");
+
+    char out[128];
+    Result rc = swkbdShow(&kbd, out, sizeof(out));
+    if (rc == 0) {
+        strncpy(current_tags, out, sizeof(current_tags) - 1);
+        current_tags[sizeof(current_tags) - 1] = 0;
+        do_search();
+    } else {
+        g_kbd_open = true;
+    }
+}
+
 static void go_home(void)
 {
     current_tags[0] = 0;
@@ -103,6 +129,17 @@ static void search_pump(void)
     int r = dl_pump(s_search_dl);
     if (r == DL_MORE)
         return;
+
+    if (r == DL_TIMEOUT) {
+        /* The stall watchdog handed the dl to the reaper; the worker still
+           owns it, so drop the pointer without reading anything. */
+        s_search_dl = nullptr;
+        post_count = 0;
+        cursor = 0;
+        snprintf(g_status, sizeof(g_status), "search timed out");
+        g_searching = false;
+        return;
+    }
 
     long code = dl_code(s_search_dl);
     uint32_t sz = dl_size(s_search_dl);
@@ -239,7 +276,7 @@ static void handle_touch(int px, int py)
         go_home();
         break;
     case UI_SEARCHBAR:
-        g_kbd_open = true;
+        open_keyboard();
         break;
     case UI_SITE:
         g_provider = (g_provider + 1) % PV_COUNT;
@@ -383,7 +420,7 @@ static void handle_buttons(uint64_t down)
         g_save_prompt = true;
 
     if (down & HidNpadButton_X)
-        g_kbd_open = true;
+        open_keyboard();
 
     /* like the other modals, history stays shut during a search: picking
        an entry while one is in flight is a silent no-op */

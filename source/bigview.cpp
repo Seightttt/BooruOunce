@@ -245,6 +245,12 @@ void bigview_pump(void)
             s_big.ready = ok;
             s_big.failed = !ok;
             s_big.retry_at = platform_now_ms();
+        } else if (r == DL_TIMEOUT) {
+            /* The reaper owns the dl now; drop it without touching it. */
+            s_big.dl = nullptr;
+            snprintf(s_err, sizeof(s_err), "download timed out");
+            s_big.failed = true;
+            s_big.retry_at = platform_now_ms();
         } else if (r == DL_ERR) {
             snprintf(s_err, sizeof(s_err), "%s", dl_err(s_big.dl));
             dl_abort(s_big.dl);

@@ -57,6 +57,19 @@
 #define DL_MAX_REDIRECTS      5     /* mirrors CURLOPT_MAXREDIRS            */
 #define DL_ZOMBIE_MAX         32    /* max concurrently reaped transfers    */
 
+/* svcGetSystemTick() runs at 1 MHz on Switch (1 tick = 1 us) */
+#define MS2TICKS(ms) ((uint64_t)(ms) * 1000ULL)
+
+/* Main-thread stall watchdog: a transfer that moves no bytes for this long
+   is abandoned with DL_TIMEOUT. Covers the one worker call we cannot bound
+   from the inside - getaddrinfo, which can sit in sfdnsres IPC forever on a
+   dead DNS server (the worker's own idle timeout never gets a chance). */
+#define DL_STALL_MS       60000
+/* Bounded waits so nothing can freeze the UI: reaper list full, and the
+   net_exit drain before socketExit(). */
+#define DL_ZOMBIE_WAIT_MS 5000
+#define DL_EXIT_DRAIN_MS  10000
+
 const Provider g_providers[PV_COUNT] = {
     { "safebooru.org", "safebooru.org" },
     { "konachan.net",  "konachan.net"  },
@@ -91,6 +104,11 @@ struct dl_s
     std::atomic<int> state;  /* ST_*; worker writes, main reads via dl_pump */
     std::atomic<int> cancel; /* main -> worker: stop at the next check      */
 
+    /* svc tick of the worker's last successful I/O; the dl_pump stall
+       watchdog compares it against now to spot transfers stuck in an
+       unkillable call (getaddrinfo) */
+    std::atomic<uint64_t> last_tick;
+
     long code;        /* final HTTP status; written before state goes non-zero */
     char err[128];    /* failure reason;   written before state goes non-zero   */
     char url[2304];   /* transfer URL; read by the worker once at startup       */
@@ -107,6 +125,7 @@ struct dl_s
 static dl_t* s_zombies[DL_ZOMBIE_MAX];
 static int s_zombie_count = 0;
 static bool s_net_inited = false;
+static bool s_csrng_inited = false;
 
 static void free_dl(dl_t* d)
 {
@@ -236,6 +255,7 @@ static int tls_send(void* vctx, const unsigned char* buf, size_t len)
         ssize_t n = send(c->fd, buf, len, MSG_NOSIGNAL);
         if (n >= 0) {
             c->idle_ms = 0;
+            c->d->last_tick.store(svcGetSystemTick(), std::memory_order_relaxed);
             return (int)n;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -263,6 +283,7 @@ static int tls_recv(void* vctx, unsigned char* buf, size_t len)
         ssize_t n = recv(c->fd, buf, len, 0);
         if (n > 0) {
             c->idle_ms = 0;
+            c->d->last_tick.store(svcGetSystemTick(), std::memory_order_relaxed);
             return (int)n;
         }
         if (n == 0)
@@ -312,6 +333,7 @@ static int conn_send(conn_t* c, const void* data, size_t len)
         ssize_t r = send(c->fd, p, left, MSG_NOSIGNAL);
         if (r >= 0) {
             c->idle_ms = 0;
+            c->d->last_tick.store(svcGetSystemTick(), std::memory_order_relaxed);
             p += (size_t)r;
             left -= (size_t)r;
             continue;
@@ -358,6 +380,7 @@ static int conn_recv(conn_t* c, void* buf, size_t len)
         ssize_t r = recv(c->fd, buf, len, 0);
         if (r > 0) {
             c->idle_ms = 0;
+            c->d->last_tick.store(svcGetSystemTick(), std::memory_order_relaxed);
             return (int)r;
         }
         if (r == 0)
@@ -962,6 +985,7 @@ dl_t* dl_start(const char* url, bool gzip)
     d->cancel.store(0);
     mutexInit(&d->lock);
     snprintf(d->url, sizeof(d->url), "%s", url);
+    d->last_tick.store(svcGetSystemTick());
 
     if (threadCreate(&d->thread, worker_entry, d, NULL, 0x40000, 0x28, -2) != 0) {
         free(d);
@@ -986,14 +1010,57 @@ void net_pump(void)
     }
 }
 
+/* Hand a still-running dl_t to the background reaper: ask the worker to
+   stop and queue it for net_pump. Never frees - until net_pump reaps it the
+   worker owns the dl_t, so the caller must drop its pointer. The wait for a
+   free reaper slot is bounded: a transfer stuck in an unkillable call
+   (getaddrinfo) is leaked rather than allowed to freeze the caller. */
+static void zombify(dl_t* d)
+{
+    d->cancel.store(1);
+    if (s_zombie_count < DL_ZOMBIE_MAX) {
+        s_zombies[s_zombie_count++] = d;
+        return;
+    }
+    uint64_t t0 = svcGetSystemTick();
+    for (;;) {
+        net_pump();
+        if (d->state.load() != ST_RUNNING) {
+            threadWaitForExit(&d->thread);
+            threadClose(&d->thread);
+            free_dl(d);
+            return;
+        }
+        if (s_zombie_count < DL_ZOMBIE_MAX) {
+            s_zombies[s_zombie_count++] = d;
+            return;
+        }
+        if (svcGetSystemTick() - t0 > MS2TICKS(DL_ZOMBIE_WAIT_MS))
+            return; /* leak: the worker still owns d */
+        svcSleepThread(1000000LL); /* 1 ms */
+    }
+}
+
 int dl_pump(dl_t* d)
 {
     if (!d)
         return DL_ERR;
     net_pump();
     int st = d->state.load();
-    if (st == ST_RUNNING)
+    if (st == ST_RUNNING) {
+        /* Stall watchdog: the worker's own idle timeout covers the socket,
+           but getaddrinfo has no bound we control. When no byte has moved
+           for DL_STALL_MS the transfer is cancelled and handed to the
+           reaper; the caller gets DL_TIMEOUT and must NOT touch the dl_t
+           again (the worker still owns it until net_pump reaps it). */
+        if (svcGetSystemTick() -
+                d->last_tick.load(std::memory_order_relaxed) >
+            MS2TICKS(DL_STALL_MS)) {
+            zombify(d);
+            return DL_TIMEOUT;
+        }
         return DL_MORE;
+    }
     if (st == ST_DONE)
         return d->code == 200 ? DL_DONE : DL_ERR;
     return DL_ERR;
@@ -1079,18 +1146,7 @@ void dl_abort(dl_t* d)
         free_dl(d);
         return;
     }
-    d->cancel.store(1);
-    if (s_zombie_count < DL_ZOMBIE_MAX) {
-        s_zombies[s_zombie_count++] = d;
-        return;
-    }
-    /* zombie list full (32 concurrent cancels): wait it out instead of
-       leaking the dl_t */
-    while (d->state.load() == ST_RUNNING)
-        svcSleepThread(1000000LL); /* 1 ms */
-    threadWaitForExit(&d->thread);
-    threadClose(&d->thread);
-    free_dl(d);
+    zombify(d);
 }
 
 long dl_code(const dl_t* d)
@@ -1114,6 +1170,12 @@ void net_init(void)
     if (s_net_inited)
         return;
     socketInitializeDefault();
+    /* The portlibs mbedtls_hardware_poll shim pulls bytes from the csrng
+       TRNG but ignores csrngGetRandomBytes' result, so without
+       csrngInitialize() the service handle is invalid and every "random"
+       byte handed to mbedTLS is uninitialized memory. If the service will
+       not open, TLS still runs on the shim - no worse than before. */
+    s_csrng_inited = (csrngInitialize() == 0);
     s_net_inited = true;
 }
 
@@ -1121,8 +1183,36 @@ void net_exit(void)
 {
     if (!s_net_inited)
         return;
-    /* every dl_t must have been aborted before this point */
+    /* Every dl_t must have been aborted before this point, so any worker
+       still alive sits in the reaper list. Cancel them all, then wait for
+       each to actually exit before socketExit() pulls the BSD layer out
+       from under it - a worker touching sockets after that is the race
+       that crashed the app on PLUS. The wait is bounded: a worker stuck in
+       getaddrinfo cannot be stopped, and leaking it beats hanging the exit
+       (it is parked in sfdnsres IPC, not in the socket layer). */
+    for (int i = 0; i < s_zombie_count; i++)
+        s_zombies[i]->cancel.store(1);
+
+    uint64_t t0 = svcGetSystemTick();
+    for (int i = 0; i < s_zombie_count;) {
+        dl_t* d = s_zombies[i];
+        if (d->state.load() == ST_RUNNING) {
+            if (svcGetSystemTick() - t0 > MS2TICKS(DL_EXIT_DRAIN_MS))
+                break; /* give up on the stragglers; they leak */
+            svcSleepThread(1000000LL);
+            continue;
+        }
+        threadWaitForExit(&d->thread);
+        threadClose(&d->thread);
+        free_dl(d);
+        s_zombies[i] = s_zombies[--s_zombie_count];
+    }
+
     socketExit();
+    if (s_csrng_inited) {
+        csrngExit();
+        s_csrng_inited = false;
+    }
     s_net_inited = false;
 }
 
