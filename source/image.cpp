@@ -9,12 +9,13 @@
 #include <cstring>
 #include <cstdio>
 
-// Only the formats both booru APIs actually serve. GIF would need an
-// animated-frame loop we do not want; stb then rejects it cleanly.
+// Only the formats both booru APIs actually serve. An animated GIF is shown
+// as its first frame, which is what stb's plain load returns.
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
 #define STBI_ONLY_PNG
 #define STBI_ONLY_BMP
+#define STBI_ONLY_GIF
 #define STBI_FAILURE_USERMSG
 // stb's own PNG parser has a set-but-unused local; not our code to fix.
 #pragma GCC diagnostic push
@@ -155,16 +156,33 @@ static void bilinear(const uint32_t* src, int sw, int sh,
         memcpy(dst, src, (size_t)sw * sh * 4);
         return;
     }
+    // Step through y * sh / dh and x * sw / dw as quotient + remainder: no
+    // division per pixel for the position, and no overflow however long and
+    // thin the image is.
+    int fy = 0, yrem = 0;
     for (int y = 0; y < dh; y++) {
-        int fy = (y * sh) / dh;             // source row
-        int wy = ((y * sh) % dh) * 256 / dh; // row weight 0..255
-        if (fy + 1 >= sh) { fy = sh - 1; wy = 0; }
-        const uint32_t* r0 = src + (size_t)fy * sw;
-        const uint32_t* r1 = (fy + 1 < sh) ? r0 + sw : r0; // wy==0 there
+        const bool lasty = fy + 1 >= sh;
+        const int wy = lasty ? 0 : yrem * 256 / dh; // row weight 0..255
+        const uint32_t* r0 = src + (size_t)(lasty ? sh - 1 : fy) * sw;
+        const uint32_t* r1 = lasty ? r0 : r0 + sw;
+        fy += sh / dh;
+        yrem += sh % dh;
+        if (yrem >= dh) {
+            yrem -= dh;
+            fy++;
+        }
         uint32_t* o = dst + (size_t)y * dw;
+        int nextx = 0, xrem = 0;
+        const int step = sw / dw, srem = sw % dw;
         for (int x = 0; x < dw; x++) {
-            int fx = (x * sw) / dw;
-            int wx = ((x * sw) % dw) * 256 / dw;
+            int fx = nextx;
+            int wx = xrem * 256 / dw;
+            nextx += step;
+            xrem += srem;
+            if (xrem >= dw) {
+                xrem -= dw;
+                nextx++;
+            }
             if (fx + 1 >= sw) { fx = sw - 1; wx = 0; }
             uint32_t p00 = r0[fx], p01 = (fx + 1 < sw) ? r0[fx + 1] : p00;
             uint32_t p10 = r1[fx], p11 = (fx + 1 < sw) ? r1[fx + 1] : p10;
@@ -245,13 +263,17 @@ uint32_t* img_decode_file_letterbox(const char* path, int maxw, int maxh,
     int ox = (maxw - dw) / 2;
     int oy = (maxh - dh) / 2;
     uint32_t* scaled = (uint32_t*)malloc((size_t)dw * dh * 4);
-    if (scaled) {
-        img_scale_down(img, w, h, scaled, dw, dh);
-        for (int y = 0; y < dh; y++)
-            memcpy(canvas + (size_t)(oy + y) * maxw + ox,
-                   scaled + (size_t)y * dw, (size_t)dw * 4);
-        free(scaled);
+    if (!scaled) { // an empty canvas must not be saved as if it were the image
+        free(canvas);
+        free(img);
+        if (err) snprintf(err, errsz, "out of memory");
+        return nullptr;
     }
+    img_scale_down(img, w, h, scaled, dw, dh);
+    for (int y = 0; y < dh; y++)
+        memcpy(canvas + (size_t)(oy + y) * maxw + ox,
+               scaled + (size_t)y * dw, (size_t)dw * 4);
+    free(scaled);
 
     free(img);
     if (iw) *iw = dw;

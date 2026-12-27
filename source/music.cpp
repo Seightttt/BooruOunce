@@ -29,7 +29,6 @@ AudioDriverWaveBuf s_wave = {};
 bool s_audren_ready = false;
 bool s_driver_ready = false;
 bool s_voice_ready = false;
-bool s_romfs_ready = false;
 bool s_on = true;
 
 int s_mempool = -1;
@@ -176,8 +175,6 @@ void release_audio(void)
     }
     if (s_audren_ready)
         audrenExit();
-    if (s_romfs_ready)
-        romfsExit();
 
     free(s_pcm);
     s_pcm = nullptr;
@@ -188,7 +185,6 @@ void release_audio(void)
     s_driver_ready = false;
     s_audren_ready = false;
     s_voice_ready = false;
-    s_romfs_ready = false;
     s_on = false;
 }
 
@@ -199,12 +195,8 @@ bool music_init(void)
     if (s_voice_ready)
         return true;
 
-    if (!s_romfs_ready) {
-        if (R_FAILED(romfsInit()))
-            return false;
-        s_romfs_ready = true;
-    }
-
+    /* main.cpp owns the ROMFS mount because the home artwork uses it too.
+       Audio initialization must not unmount it when the OGG or audren fails. */
     if (!load_pcm()) {
         release_audio();
         return false;

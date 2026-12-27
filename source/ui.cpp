@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 
 #include "app.hpp"
 #include "net.hpp"
@@ -22,6 +23,7 @@
 #include "sdata.hpp"
 #include "keyboard.hpp"
 #include "platform.hpp"
+#include "image.hpp"
 
 //--- overlay geometry (shared by draw + touch, kept as macros so both
 //    sides see the exact same numbers) ---------------------------------------
@@ -57,6 +59,22 @@
 #define AN_H 280
 #define AN_X ((SCREEN_W - AN_W) / 2)
 #define AN_Y ((SCREEN_H - AN_H) / 2)
+
+#define AW_W 820
+#define AW_H 430
+#define AW_X ((SCREEN_W - AW_W) / 2)
+#define AW_Y ((SCREEN_H - AW_H) / 2)
+#define AW_BTN_Y (AW_Y + 330)
+#define AW_BTN_W 340
+#define AW_BTN_H 64
+#define AW_NO_X  (AW_X + 50)
+#define AW_YES_X (AW_X + AW_W - 50 - AW_BTN_W)
+
+//--- home artwork -------------------------------------------------------------
+
+static uint32_t* s_home_art[2] = { nullptr, nullptr };
+static int s_home_art_w[2] = { 0, 0 };
+static int s_home_art_h[2] = { 0, 0 };
 
 //--- icons (rect approximations; the software renderer has no triangles) ----
 
@@ -107,6 +125,15 @@ static int ty(int box_y, int box_h, int s)
     return box_y + (box_h - 16 * s) / 2;
 }
 
+// site button label; the adult sites are marked
+static void draw_site_name(int cx, int y)
+{
+    char site[48];
+    snprintf(site, sizeof(site), "%s%s", provider_name(),
+             provider()->adult ? " 18+" : "");
+    draw_text_center(cx, y, site, COL_TEXT, 1);
+}
+
 //--- top bar ------------------------------------------------------------------
 
 static void draw_topbar(void)
@@ -132,8 +159,7 @@ static void draw_topbar(void)
     // site button
     draw_fill_rect(SITE_X, SITE_Y, SITE_W, SITE_H, COL_BTN);
     draw_rect_outline(SITE_X, SITE_Y, SITE_W, SITE_H, 2, COL_LINE);
-    draw_text_center(SITE_X + SITE_W / 2, ty(SITE_Y, SITE_H, 1),
-                     provider_name(), COL_TEXT, 1);
+    draw_site_name(SITE_X + SITE_W / 2, ty(SITE_Y, SITE_H, 1));
 
     // history + about
     draw_fill_rect(HIST_X, HIST_Y, HIST_S, HIST_S, COL_BTN);
@@ -144,12 +170,23 @@ static void draw_topbar(void)
     draw_rect_outline(ABOUT_X, ABOUT_Y, ABOUT_S, ABOUT_S, 2, COL_LINE);
     icon_about(ABOUT_X + ABOUT_S / 2, ABOUT_Y + ABOUT_S / 2);
 
-    // status line, right-aligned; long errors are cut at the button edge
-    if (g_status[0]) {
-        char st[64];
+    // status line, right-aligned; long errors are cut at the button edge.
+    // A running save and its 3s result take precedence over the search.
+    char st[29];
+    uint32_t col = COL_DIM;
+    if (save_state() == SAVE_ACTIVE) {
+        snprintf(st, sizeof(st), "saving... %u KB",
+                 (unsigned)(save_bytes() / 1024));
+    } else if (save_status_live()) {
+        bool ok = save_state() == SAVE_OK;
+        snprintf(st, sizeof(st), "%s%s", ok ? "saved!" : "save: ",
+                 ok ? "" : save_error());
+        col = ok ? COL_OK : COL_ERR;
+    } else {
         snprintf(st, sizeof(st), "%.28s", g_status);
-        draw_text_right(SCREEN_W - 10, ty(0, TOPBAR_H, 1), st, COL_DIM, 1);
     }
+    if (st[0])
+        draw_text_right(SCREEN_W - 10, ty(0, TOPBAR_H, 1), st, col, 1);
 }
 
 //--- big view ------------------------------------------------------------------
@@ -161,30 +198,48 @@ static void draw_bigview(void)
 
     const uint32_t* px = nullptr;
     int w = 0, h = 0;
-    if (post_count > 0 && cursor >= 0 && cursor < post_count &&
-        bigview_get(cursor, &px, &w, &h)) {
+    bool have_post = post_count > 0 && cursor >= 0 && cursor < post_count;
+    if (have_post && bigview_get(cursor, &px, &w, &h)) {
         draw_image_fit(BIG_X, BIG_Y, BIG_W, BIG_H, px, w, h);
         return;
     }
 
+    /* The enlarged thumbnail is only a temporary placeholder while the
+       sample/original transfer is loading (or if that transfer fails). */
+    bool have_thumb = have_post && bigview_preview(cursor, &px, &w, &h);
+    if (have_thumb)
+        draw_image_fit(BIG_X, BIG_Y, BIG_W, BIG_H, px, w, h);
+
     const char* msg = nullptr;
     uint32_t col = COL_DIM;
     char tmp[192];
-    if (g_searching)
+    if (g_searching && post_count <= 0)
         msg = "searching...";
     else if (post_count <= 0)
         msg = "press X to search";
     else if (bigview_busy()) {
-        snprintf(tmp, sizeof(tmp), "loading image... %u KB",
+        snprintf(tmp, sizeof(tmp), "loading full size... %u KB",
                  bigview_bytes() / 1024);
         msg = tmp;
     } else if (bigview_failed() && bigview_error()[0]) {
-        msg = bigview_error();
+        snprintf(tmp, sizeof(tmp), "full size unavailable: %.150s",
+                 bigview_error());
+        msg = tmp;
         col = COL_ERR;
+    } else if (have_thumb) {
+        msg = "loading full size...";
     }
-    if (msg)
-        draw_text_center(BIG_X + BIG_W / 2, BIG_Y + BIG_H / 2 - 16, msg, col,
-                         2);
+
+    if (msg) {
+        if (have_thumb) {
+            draw_fill_rect(BIG_X, BIG_Y + BIG_H - 30, BIG_W, 30, COL_VIEW);
+            draw_text_center(BIG_X + BIG_W / 2, BIG_Y + BIG_H - 22, msg, col,
+                             1);
+        } else {
+            draw_text_center(BIG_X + BIG_W / 2, BIG_Y + BIG_H / 2 - 16, msg,
+                             col, 2);
+        }
+    }
 }
 
 //--- thumbnail grid ---------------------------------------------------------------
@@ -208,8 +263,9 @@ static void draw_grid(void)
         const uint32_t* px = nullptr;
         int iw = 0, ih = 0;
         if (thumb_get(post, &px, &iw, &ih)) {
-            draw_image(x + (w - iw) / 2, y + (h - ih) / 2, px, iw, ih, iw,
-                       ih);
+            draw_image_fit(x + (w - THUMB_MAX_DIM) / 2,
+                           y + (h - THUMB_MAX_DIM) / 2, THUMB_MAX_DIM,
+                           THUMB_MAX_DIM, px, iw, ih);
         } else {
             draw_text_center(x + w / 2, y + h / 2 - 8, "...", COL_DIM, 1);
         }
@@ -223,11 +279,16 @@ static void draw_botbar(void)
     draw_fill_rect(0, BOTBAR_Y, SCREEN_W, BOTBAR_H, COL_BAR);
     draw_fill_rect(0, BOTBAR_Y, SCREEN_W, 2, COL_LINE);
 
-    char left[64];
+    char left[96];
     if (post_count > 0) {
         int pages = (post_count + PAGE_SIZE - 1) / PAGE_SIZE;
-        snprintf(left, sizeof(left), "page %d/%d   post %d/%d",
-                 cursor / PAGE_SIZE + 1, pages, cursor + 1, post_count);
+        /* neither site reports a total: "+" means there is more to load */
+        const char* more = g_end_of_results ? "" : "+";
+        snprintf(left, sizeof(left), "page %d/%d%s   post %d/%d%s%s",
+                 cursor / PAGE_SIZE + 1, pages, more, cursor + 1, post_count,
+                 more,
+                 g_end_of_results ? "   end" :
+                 (g_searching ? "   loading..." : ""));
     } else {
         snprintf(left, sizeof(left), "no posts");
     }
@@ -244,6 +305,92 @@ static void draw_botbar(void)
                    sound_ready && music_on() ? COL_SEL_FILL : COL_BTN);
     draw_rect_outline(SND_X, SND_Y, SND_W, SND_H, 2, COL_LINE);
     draw_text_center(SND_X + SND_W / 2, ty(SND_Y, SND_H, 1), sound_label,
+                     sound_ready && music_on() ? COL_TEXT : COL_DIM, 1);
+}
+
+//--- pre-search home screen ----------------------------------------------------
+
+static void draw_home(void)
+{
+    draw_fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
+
+    int which = g_provider == 0 ? 0 : 1;
+    const uint32_t* art = s_home_art[which];
+    if (!art)
+        art = s_home_art[1 - which]; /* cosmetic fallback only */
+    if (provider()->adult) {
+        /* the artwork names the two all-ages sites */
+        draw_text_center(SCREEN_W / 2, HOME_ART_Y + HOME_ART_H / 2 - 40,
+                         provider_name(), COL_ACCENT, 4);
+        draw_text_center(SCREEN_W / 2, HOME_ART_Y + HOME_ART_H / 2 + 44,
+                         "18+ site: explicit content", COL_ERR, 2);
+    } else if (art) {
+        draw_image_fit(HOME_ART_X, HOME_ART_Y, HOME_ART_W, HOME_ART_H,
+                       art, s_home_art_w[which] ? s_home_art_w[which]
+                                                : s_home_art_w[1 - which],
+                       s_home_art_h[which] ? s_home_art_h[which]
+                                           : s_home_art_h[1 - which]);
+    } else {
+        draw_text_center(SCREEN_W / 2, HOME_ART_Y + HOME_ART_H / 2,
+                         "title artwork unavailable", COL_DIM, 2);
+    }
+
+    draw_text_center(SCREEN_W / 2, HOME_TITLE_Y, "BooruOunce", COL_TEXT, 3);
+
+    draw_fill_rect(HOME_SITE_X, HOME_SITE_Y, HOME_SITE_W, HOME_SITE_H,
+                   COL_BTN);
+    draw_rect_outline(HOME_SITE_X, HOME_SITE_Y, HOME_SITE_W, HOME_SITE_H, 2,
+                      COL_LINE);
+    draw_site_name(HOME_SITE_X + HOME_SITE_W / 2,
+                   ty(HOME_SITE_Y, HOME_SITE_H, 1));
+
+    draw_fill_rect(HOME_SEARCH_X, HOME_SEARCH_Y, HOME_SEARCH_W,
+                   HOME_SEARCH_H, COL_BTN);
+    draw_rect_outline(HOME_SEARCH_X, HOME_SEARCH_Y, HOME_SEARCH_W,
+                      HOME_SEARCH_H, 2, COL_ACCENT);
+    draw_text_center(HOME_SEARCH_X + HOME_SEARCH_W / 2,
+                     ty(HOME_SEARCH_Y, HOME_SEARCH_H, 2),
+                     "Tap or press A to search",
+                     COL_TEXT, 2);
+
+    if (g_status[0])
+        draw_text_center(SCREEN_W / 2, 652, g_status,
+                         strstr(g_status, "failed") ? COL_ERR : COL_DIM, 1);
+    draw_text_center(SCREEN_W / 2, HOME_FOOTER_Y,
+                     "MINUS: site   A: search   ZR: 18+ sites   PLUS: exit", COL_DIM, 1);
+
+    draw_fill_rect(HOME_HIST_X, HOME_HIST_Y, HOME_HIST_S, HOME_HIST_S,
+                   COL_BTN);
+    draw_rect_outline(HOME_HIST_X, HOME_HIST_Y, HOME_HIST_S, HOME_HIST_S, 2,
+                      COL_LINE);
+    icon_hist(HOME_HIST_X + HOME_HIST_S / 2, HOME_HIST_Y + HOME_HIST_S / 2);
+
+    draw_fill_rect(HOME_ABOUT_X, HOME_ABOUT_Y, HOME_ABOUT_S, HOME_ABOUT_S,
+                   COL_BTN);
+    draw_rect_outline(HOME_ABOUT_X, HOME_ABOUT_Y, HOME_ABOUT_S, HOME_ABOUT_S,
+                      2, COL_LINE);
+    icon_about(HOME_ABOUT_X + HOME_ABOUT_S / 2,
+               HOME_ABOUT_Y + HOME_ABOUT_S / 2);
+
+    const bool adult = sdata_adult();
+    draw_fill_rect(HOME_ADULT_X, HOME_ADULT_Y, HOME_ADULT_W, HOME_ADULT_H,
+                   adult ? COL_SEL_FILL : COL_BTN);
+    draw_rect_outline(HOME_ADULT_X, HOME_ADULT_Y, HOME_ADULT_W, HOME_ADULT_H,
+                      2, COL_LINE);
+    draw_text_center(HOME_ADULT_X + HOME_ADULT_W / 2,
+                     ty(HOME_ADULT_Y, HOME_ADULT_H, 1),
+                     adult ? "18+ SITES ON" : "18+ SITES OFF",
+                     adult ? COL_TEXT : COL_DIM, 1);
+
+    const bool sound_ready = music_available();
+    const char* sound_label = !sound_ready ? "SND N/A"
+                                           : (music_on() ? "SND ON" : "SND OFF");
+    draw_fill_rect(HOME_SND_X, HOME_SND_Y, HOME_SND_W, HOME_SND_H,
+                   sound_ready && music_on() ? COL_SEL_FILL : COL_BTN);
+    draw_rect_outline(HOME_SND_X, HOME_SND_Y, HOME_SND_W, HOME_SND_H, 2,
+                      COL_LINE);
+    draw_text_center(HOME_SND_X + HOME_SND_W / 2,
+                     ty(HOME_SND_Y, HOME_SND_H, 1), sound_label,
                      sound_ready && music_on() ? COL_TEXT : COL_DIM, 1);
 }
 
@@ -333,18 +480,49 @@ static void draw_about(void)
     const char* lines[] = {
         "port of Booru3DS by Misakii-P (MIT license)",
         "sites: safebooru.org / konachan.net",
-        "SFW content only",
+        "18+ sites (off by default): konachan.com / yande.re / danbooru",
         "",
         "saves: SD, avatar folder or system album",
         "music: original Booru3DS loop (ZL toggles)",
     };
-    for (int i = 0; i < 6; i++) {
-        draw_text_center(AB_X + AB_W / 2, y, lines[i], COL_TEXT, 1);
+    for (const char* line : lines) {
+        draw_text_center(AB_X + AB_W / 2, y, line, COL_TEXT, 1);
         y += 30;
     }
 
     draw_text_center(AB_X + AB_W / 2, AB_Y + AB_H - 30, "tap or B: close",
                      COL_DIM, 1);
+}
+
+static void draw_adult_prompt(void)
+{
+    scrim();
+    panel(AW_X, AW_Y, AW_W, AW_H);
+
+    const int cx = AW_X + AW_W / 2;
+    draw_text_center(cx, AW_Y + 32, "Warning: adult content", COL_ERR, 3);
+    draw_text_center(cx, AW_Y + 106, "These sites show nudity and",
+                     COL_TEXT, 2);
+    draw_text_center(cx, AW_Y + 142, "explicit sexual images.",
+                     COL_TEXT, 2);
+    draw_text_center(cx, AW_Y + 190,
+                     "Adds konachan.com, yande.re and danbooru.donmai.us to "
+                     "the site list.", COL_DIM, 1);
+    draw_text_center(cx, AW_Y + 234,
+                     "Pictures saved to the album can be seen by everyone who "
+                     "uses this console.", COL_DIM, 1);
+    draw_text_center(cx, AW_Y + 268,
+                     "Only turn this on if you are 18 or older.", COL_TEXT, 2);
+
+    draw_fill_rect(AW_NO_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H, COL_BTN);
+    draw_rect_outline(AW_NO_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H, 2, COL_LINE);
+    draw_text_center(AW_NO_X + AW_BTN_W / 2, ty(AW_BTN_Y, AW_BTN_H, 2),
+                     "B: Cancel", COL_TEXT, 2);
+
+    draw_fill_rect(AW_YES_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H, COL_BTN);
+    draw_rect_outline(AW_YES_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H, 2, COL_ERR);
+    draw_text_center(AW_YES_X + AW_BTN_W / 2, ty(AW_BTN_Y, AW_BTN_H, 2),
+                     "A: I'm 18+, turn on", COL_TEXT, 2);
 }
 
 static void draw_album_notice(void)
@@ -366,18 +544,50 @@ static void draw_album_notice(void)
 
 //--- public ------------------------------------------------------------------------
 
+void ui_init(void)
+{
+    static const char* const paths[2] = {
+        "romfs:/home-safebooru.png", "romfs:/home-konachan.png"
+    };
+    for (int i = 0; i < 2; i++) {
+        char err[64];
+        if (!img_decode_file(paths[i], &s_home_art[i], &s_home_art_w[i],
+                             &s_home_art_h[i], err, sizeof(err))) {
+            s_home_art[i] = nullptr;
+            s_home_art_w[i] = 0;
+            s_home_art_h[i] = 0;
+        }
+    }
+}
+
+void ui_exit(void)
+{
+    for (int i = 0; i < 2; i++) {
+        free(s_home_art[i]);
+        s_home_art[i] = nullptr;
+        s_home_art_w[i] = 0;
+        s_home_art_h[i] = 0;
+    }
+}
+
 void ui_draw(void)
 {
     draw_fill_rect(0, 0, SCREEN_W, SCREEN_H, COL_BG);
 
-    draw_topbar();
-    draw_bigview();
-    draw_grid();
-    draw_botbar();
+    if (screen == SCR_HOME) {
+        draw_home();
+    } else {
+        draw_topbar();
+        draw_bigview();
+        draw_grid();
+        draw_botbar();
+    }
 
     // modal overlays, most modal last
     if (g_save_prompt)
         draw_save_prompt();
+    if (g_adult_prompt)
+        draw_adult_prompt();
     if (g_about_open)
         draw_about();
     if (g_hist_open)
@@ -397,6 +607,16 @@ UiAction ui_touch(int px, int py, int* post, int* hist_row)
 
     if (g_album_notice)
         return UI_CLOSE;
+
+    if (g_adult_prompt) {
+        if (in_rect(px, py, AW_YES_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H))
+            return UI_ADULT_YES;
+        // cancel, or anywhere outside; a stray tap on the text does nothing
+        if (in_rect(px, py, AW_NO_X, AW_BTN_Y, AW_BTN_W, AW_BTN_H) ||
+            !in_rect(px, py, AW_X, AW_Y, AW_W, AW_H))
+            return UI_ADULT_NO;
+        return UI_NONE;
+    }
 
     if (g_save_prompt) {
         if (in_rect(px, py, SP_SD_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H))
@@ -426,7 +646,28 @@ UiAction ui_touch(int px, int py, int* post, int* hist_row)
         return UI_NONE;
     }
 
-    // main screen
+    if (screen == SCR_HOME) {
+        if (in_rect(px, py, HOME_SND_X, HOME_SND_Y, HOME_SND_W, HOME_SND_H))
+            return UI_SOUND;
+        if (in_rect(px, py, HOME_ADULT_X, HOME_ADULT_Y, HOME_ADULT_W,
+                    HOME_ADULT_H))
+            return UI_ADULT;
+        if (in_rect(px, py, HOME_SEARCH_X, HOME_SEARCH_Y, HOME_SEARCH_W,
+                    HOME_SEARCH_H))
+            return UI_SEARCHBAR;
+        if (in_rect(px, py, HOME_SITE_X, HOME_SITE_Y, HOME_SITE_W,
+                    HOME_SITE_H))
+            return UI_SITE;
+        if (in_rect(px, py, HOME_HIST_X, HOME_HIST_Y, HOME_HIST_S,
+                    HOME_HIST_S))
+            return UI_HIST;
+        if (in_rect(px, py, HOME_ABOUT_X, HOME_ABOUT_Y, HOME_ABOUT_S,
+                    HOME_ABOUT_S))
+            return UI_ABOUT;
+        return UI_NONE;
+    }
+
+    // results screen
     if (in_rect(px, py, HOME_BTN_X, HOME_BTN_Y, HOME_BTN_S, HOME_BTN_S))
         return UI_HOME;
     if (in_rect(px, py, SBAR_X, SBAR_Y, SBAR_W, SBAR_H))

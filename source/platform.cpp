@@ -5,10 +5,11 @@
 
 #include "platform.hpp"
 #include "font8x16.hpp"
+#include "image.hpp"
 
-// The touchscreen reports coordinates in the panel's native space. The
-// Switch 2 panel is 1280x720 like the framebuffer, so the mapping is 1:1;
-// if a future firmware reports something else, these are the only knobs.
+// hid reports touches in 1280x720 units whatever the panel resolution, the
+// same units as the layout, so the mapping is 1:1; if a future firmware
+// reports something else, these are the only knobs.
 #define TOUCH_MAP_X 1
 #define TOUCH_MAP_Y 1
 
@@ -17,6 +18,8 @@ namespace {
 NWindow*   s_win = nullptr;
 Framebuffer s_fb;
 bool       s_fb_ok = false;
+int        s_fb_w = SCREEN_W; // framebuffer size in pixels
+int        s_fb_h = SCREEN_H;
 uint32_t*  s_fb_data = nullptr;
 uint32_t   s_stride = 0;
 
@@ -34,12 +37,24 @@ bool platform_init(void)
     if (!s_win)
         return false;
 
-    Result rc = framebufferCreate(&s_fb, s_win, SCREEN_W, SCREEN_H,
-                                  PIXEL_FORMAT_RGBA_8888, 2);
-    if (R_FAILED(rc))
+    // The panel is 1920x1080. A 1280x720 framebuffer would be stretched over
+    // it, which blurs every image; it is only the fallback.
+    static const int sizes[][2] = { { 1920, 1080 }, { SCREEN_W, SCREEN_H } };
+    for (const auto& size : sizes) {
+        if (R_FAILED(framebufferCreate(&s_fb, s_win, size[0], size[1],
+                                       PIXEL_FORMAT_RGBA_8888, 2)))
+            continue;
+        if (R_FAILED(framebufferMakeLinear(&s_fb))) {
+            framebufferClose(&s_fb);
+            continue;
+        }
+        s_fb_w = size[0];
+        s_fb_h = size[1];
+        s_fb_ok = true;
+        break;
+    }
+    if (!s_fb_ok)
         return false;
-    framebufferMakeLinear(&s_fb);
-    s_fb_ok = true;
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&s_pad);
@@ -157,41 +172,96 @@ uint32_t platform_now_ms(void)
 
 //--- drawing ------------------------------------------------------------------
 
+int platform_px(int layout)
+{
+    // floor, also for negatives, so neighbouring rects always meet
+    int v = layout * s_fb_h;
+    return v >= 0 ? v / SCREEN_H : -((-v + SCREEN_H - 1) / SCREEN_H);
+}
+
 namespace {
 
-inline void fb_plot(int x, int y, uint32_t color)
+// Fill in framebuffer pixels, [x0,x1) x [y0,y1), clipped.
+void fill_px(int x0, int y0, int x1, int y1, uint32_t color)
 {
-    if (!s_fb_data || x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H)
+    if (!s_fb_data)
         return;
-    s_fb_data[(size_t)y * s_stride + x] = color;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > s_fb_w) x1 = s_fb_w;
+    if (y1 > s_fb_h) y1 = s_fb_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    uint32_t* first = s_fb_data + (size_t)y0 * s_stride + x0;
+    for (int i = 0; i < x1 - x0; i++)
+        first[i] = color;
+    for (int y = y0 + 1; y < y1; y++)
+        memcpy(first + (size_t)(y - y0) * s_stride, first,
+               (size_t)(x1 - x0) * 4);
+}
+
+// color over dst, a/128 opaque
+inline uint32_t blend(uint32_t dst, uint32_t color, unsigned a)
+{
+    uint32_t out = 0xFF000000u;
+    for (int sh = 0; sh < 24; sh += 8) {
+        unsigned d = (dst >> sh) & 0xFF, c = (color >> sh) & 0xFF;
+        out |= ((d * (128 - a) + c * a) >> 7) << sh;
+    }
+    return out;
+}
+
+// One 8x16 glyph drawn cw x ch pixels large. At 1080p a font pixel is 1.5
+// screen pixels wide, so each screen pixel is weighted by how much of it the
+// glyph covers; rounding instead would make the strokes uneven.
+void draw_glyph(int gx, int gy, const uint8_t* bits, int cw, int ch,
+                uint32_t color)
+{
+    if (gx < 0 || gy < 0 || gx + cw > s_fb_w || gy + ch > s_fb_h)
+        return;
+    for (int dy = 0; dy < ch; dy++) {
+        uint32_t* dst = s_fb_data + (size_t)(gy + dy) * s_stride + gx;
+        int y0 = dy * FONT_GLYPH_H, y1 = y0 + FONT_GLYPH_H;
+        for (int dx = 0; dx < cw; dx++) {
+            int x0 = dx * FONT_GLYPH_W, x1 = x0 + FONT_GLYPH_W;
+            unsigned area = 0; // out of GLYPH_W * GLYPH_H == 128
+            for (int r = y0 / ch; r * ch < y1; r++) {
+                if (!bits[r])
+                    continue;
+                int oy = (y1 < (r + 1) * ch ? y1 : (r + 1) * ch) -
+                         (y0 > r * ch ? y0 : r * ch);
+                for (int c = x0 / cw; c * cw < x1; c++)
+                    if (bits[r] & (1 << (FONT_GLYPH_W - 1 - c)))
+                        area += oy *
+                                ((x1 < (c + 1) * cw ? x1 : (c + 1) * cw) -
+                                 (x0 > c * cw ? x0 : c * cw));
+            }
+            if (area >= 128)
+                dst[dx] = color;
+            else if (area)
+                dst[dx] = blend(dst[dx], color, area);
+        }
+    }
 }
 
 } // namespace
 
 void draw_fill_rect(int x, int y, int w, int h, uint32_t color)
 {
-    if (!s_fb_data)
-        return;
-    // clip
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > SCREEN_W) w = SCREEN_W - x;
-    if (y + h > SCREEN_H) h = SCREEN_H - y;
-    if (w <= 0 || h <= 0)
-        return;
-    for (int row = 0; row < h; row++) {
-        uint32_t* dst = s_fb_data + (size_t)(y + row) * s_stride + x;
-        for (int col = 0; col < w; col++)
-            dst[col] = color;
-    }
+    fill_px(platform_px(x), platform_px(y), platform_px(x + w),
+            platform_px(y + h), color);
 }
 
 void draw_rect_outline(int x, int y, int w, int h, int t, uint32_t color)
 {
-    draw_fill_rect(x, y, w, t, color);
-    draw_fill_rect(x, y + h - t, w, t, color);
-    draw_fill_rect(x, y, t, h, color);
-    draw_fill_rect(x + w - t, y, t, h, color);
+    // one pixel thickness for all four sides, whatever they round to
+    int x0 = platform_px(x), x1 = platform_px(x + w);
+    int y0 = platform_px(y), y1 = platform_px(y + h);
+    int pt = platform_px(t);
+    fill_px(x0, y0, x1, y0 + pt, color);
+    fill_px(x0, y1 - pt, x1, y1, color);
+    fill_px(x0, y0, x0 + pt, y1, color);
+    fill_px(x1 - pt, y0, x1, y1, color);
 }
 
 int text_width(const char* s, int scale)
@@ -205,33 +275,24 @@ int text_width(const char* s, int scale)
 
 void draw_text(int x, int y, const char* s, uint32_t color, int scale)
 {
-    int cx = x;
+    if (!s_fb_data)
+        return;
+    const int cw = platform_px(FONT_GLYPH_W * scale);
+    const int ch = platform_px(FONT_GLYPH_H * scale);
+    const int left = platform_px(x);
+    int gx = left, gy = platform_px(y);
     for (const char* p = s; *p; p++) {
         unsigned char c = (unsigned char)*p;
         if (c == '\n') {
-            cx = x;
-            y += FONT_GLYPH_H * scale;
+            gx = left;
+            gy += ch;
             continue;
         }
         int idx = c - FONT_FIRST_CHAR;
-        const uint8_t* glyph = (idx >= 0 && idx < FONT_NUM_CHARS)
-            ? &font8x16[idx][0]
-            : &font8x16['?' - FONT_FIRST_CHAR][0];
-        for (int row = 0; row < FONT_GLYPH_H; row++) {
-            uint8_t bits = glyph[row];
-            if (!bits)
-                continue;
-            for (int col = 0; col < FONT_GLYPH_W; col++) {
-                if (!(bits & (1 << (FONT_GLYPH_W - 1 - col))))
-                    continue;
-                if (scale == 1)
-                    fb_plot(cx + col, y + row, color);
-                else
-                    draw_fill_rect(cx + col * scale, y + row * scale,
-                                   scale, scale, color);
-            }
-        }
-        cx += FONT_GLYPH_W * scale;
+        if (idx < 0 || idx >= FONT_NUM_CHARS)
+            idx = '?' - FONT_FIRST_CHAR;
+        draw_glyph(gx, gy, &font8x16[idx][0], cw, ch, color);
+        gx += cw;
     }
 }
 
@@ -245,36 +306,41 @@ void draw_text_center(int center_x, int y, const char* s, uint32_t color, int sc
     draw_text(center_x - text_width(s, scale) / 2, y, s, color, scale);
 }
 
-void draw_image(int x, int y, const uint32_t* src, int sw, int sh,
-                int dw, int dh)
-{
-    if (!s_fb_data || !src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
-        return;
-    for (int dy = 0; dy < dh; dy++) {
-        int ty = y + dy;
-        if (ty < 0 || ty >= SCREEN_H)
-            continue;
-        int sy = dy * sh / dh;
-        const uint32_t* srcrow = src + (size_t)sy * sw;
-        for (int dx = 0; dx < dw; dx++) {
-            int tx = x + dx;
-            if (tx < 0 || tx >= SCREEN_W)
-                continue;
-            int sx = dx * sw / dw;
-            fb_plot(tx, ty, srcrow[sx]);
-        }
-    }
-}
-
 void draw_image_fit(int x, int y, int box_w, int box_h,
                     const uint32_t* src, int sw, int sh)
 {
-    if (sw <= 0 || sh <= 0)
+    if (!s_fb_data || !src || sw <= 0 || sh <= 0)
         return;
-    int dw = box_w, dh = (int)((int64_t)box_w * sh / sw);
-    if (dh > box_h) {
-        dh = box_h;
-        dw = (int)((int64_t)box_h * sw / sh);
+    const int bw = platform_px(box_w), bh = platform_px(box_h);
+    int dw = 0, dh = 0;
+    img_fit_dims(sw, sh, bw, bh, &dw, &dh);
+    const int x0 = platform_px(x) + (bw - dw) / 2;
+    const int y0 = platform_px(y) + (bh - dh) / 2;
+    if (x0 < 0 || y0 < 0 || x0 + dw > s_fb_w || y0 + dh > s_fb_h)
+        return; // every box in the layout is on screen
+
+    int prev = -1;
+    for (int dy = 0; dy < dh; dy++) {
+        uint32_t* dst = s_fb_data + (size_t)(y0 + dy) * s_stride + x0;
+        int sy = (int)((int64_t)dy * sh / dh);
+        const uint32_t* row = src + (size_t)sy * sw;
+        if (dw == sw) {
+            memcpy(dst, row, (size_t)dw * 4);
+        } else if (sy == prev) {
+            memcpy(dst, dst - s_stride, (size_t)dw * 4);
+        } else {
+            // step through dx * sw / dw without a division per pixel
+            const int step = sw / dw, srem = sw % dw;
+            for (int dx = 0, sx = 0, rem = 0; dx < dw; dx++) {
+                dst[dx] = row[sx];
+                sx += step;
+                rem += srem;
+                if (rem >= dw) {
+                    rem -= dw;
+                    sx++;
+                }
+            }
+        }
+        prev = sy;
     }
-    draw_image(x + (box_w - dw) / 2, y + (box_h - dh) / 2, src, sw, sh, dw, dh);
 }

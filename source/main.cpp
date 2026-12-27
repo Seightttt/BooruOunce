@@ -1,15 +1,15 @@
 // main.cpp - BooruOunce entry point, state and input state machine.
 //
 // Port of the 3DS main.c. The app is a straight loop: poll input, route it
-// through the modal stack (album notice -> save prompt -> about -> history
-// -> keyboard -> main screen), pump the async transfers, draw one frame.
-// There is no Screen enum like the 3DS version had: the single 1280x720
-// layout always shows the grid, and an empty result set is just "press X
-// to search".
+// through the modal stack (album notice -> 18+ warning -> save prompt ->
+// about -> history -> keyboard -> main screen), pump the async transfers, draw one frame.
+// The single 1280x720 layout has two states: the original title/home screen
+// before the first search, and the consolidated image/grid browser afterwards.
 
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <climits>
 
 #include <switch.h>
 
@@ -31,61 +31,146 @@
 
 int cursor = 0;
 char current_tags[128] = "";
+Screen screen = SCR_HOME;
 
 char g_status[256] = "";
 
-/* API providers: safebooru (gelbooru dapi) and konachan.net. The table
-   (names + hosts) lives in net.cpp so every URL builder resolves relative
-   paths against the site that is actually selected. */
+/* API providers. The table (names, hosts, API types) lives in net.cpp so
+   every URL builder resolves relative paths against the site that is actually selected. */
 int g_provider = 0;
 bool g_save_prompt = false;
 bool g_about_open = false;
+bool g_adult_prompt = false;
 bool g_searching = false;
+bool g_end_of_results = false;
 bool g_hist_open = false;
 int g_hist_sel = 0;
 bool g_album_notice = false;
 bool g_kbd_open = false;
 
 static bool g_quit = false;
+static bool s_romfs_ready = false;
 
 /* ------------------------------------------------------------------ */
 /* actions                                                             */
 /* ------------------------------------------------------------------ */
 
 static dl_t* s_search_dl = nullptr;
+static int s_next_batch = 0;       /* zero-based batch to request next */
+static int s_pending_cursor = -1;  /* movement waiting for an appended batch */
+static bool s_append = false;      /* current response extends the old list */
+static bool s_append_unmet = false; /* last append has not succeeded (yet) */
+static uint32_t s_append_ms = 0;    /* when that append was requested */
+static int s_empty_batches = 0;     /* filtered to nothing, in a row */
 
-static void do_search(void)
+/* Give up on a query after this many batches without a post to show. */
+#define MAX_EMPTY_BATCHES 5
+
+/* Cancellation is safe here: dl_abort leaves the allocation to the reaper,
+   and the pointer is never used again. Starting a new query or changing the
+   provider therefore cannot let an old response populate the new state. */
+static void cancel_search(void)
 {
-    if (g_searching)
-        return;
+    if (s_search_dl) {
+        dl_abort(s_search_dl);
+        s_search_dl = nullptr;
+    }
+    g_searching = false;
+}
+
+static void start_request(bool append)
+{
     char enc[512];
-    char url[1024];
+    char url[NET_URL_CAP];
 
+    s_append = append;
+    s_append_unmet = append;
+    s_append_ms = platform_now_ms();
     g_searching = true;
+    snprintf(g_status, sizeof(g_status), "%s",
+             append ? "loading more..." : "searching...");
 
-    /* free sockets so the search request has a clean connection */
-    thumbs_suspend();
-    bigview_abort();
-
-    snprintf(g_status, sizeof(g_status), "searching...");
-
+    /* sent as typed; no tags at all lists the newest posts */
     url_encode(current_tags, enc, sizeof(enc));
-    if (g_provider == 0)
+
+    if (s_next_batch < 0 || s_next_batch > INT_MAX / POST_BATCH_SIZE) {
+        g_searching = false;
+        snprintf(g_status, sizeof(g_status), "too many results");
+        return;
+    }
+    const Provider* pv = provider();
+    switch (pv->api) {
+    case API_GELBOORU:
+        /* pid is a 0-based page number, so pid=1 starts at post 100. (Only
+           the website's own page links use it as a post offset.) */
         snprintf(url, sizeof(url),
-                 "https://safebooru.org/index.php?page=dapi&s=post&q=index"
-                 "&json=1&limit=%d&tags=%s", MAX_POSTS, enc);
-    else
-        snprintf(url, sizeof(url),
-                 "https://konachan.net/post.json?limit=%d&tags=%s",
-                 MAX_POSTS, enc);
+                 "https://%s/index.php?page=dapi&s=post&q=index"
+                 "&json=1&limit=%d&pid=%d&tags=%s",
+                 pv->host, POST_BATCH_SIZE, s_next_batch, enc);
+        break;
+    case API_MOEBOORU:
+    case API_DANBOORU:
+        /* page is 1-based */
+        snprintf(url, sizeof(url), "https://%s/%s?limit=%d&page=%d&tags=%s",
+                 pv->host,
+                 pv->api == API_DANBOORU ? "posts.json" : "post.json",
+                 POST_BATCH_SIZE, s_next_batch + 1, enc);
+        break;
+    }
 
     s_search_dl = dl_start(url, true);
     if (!s_search_dl) {
         g_searching = false;
-        post_count = 0;
-        cursor = 0;
-        snprintf(g_status, sizeof(g_status), "search failed");
+        snprintf(g_status, sizeof(g_status), "%s",
+                 append ? "could not load more" : "search failed");
     }
+}
+
+/* A new query always starts with batch zero and replaces the old result set. */
+static void do_search(void)
+{
+    cancel_search();
+    posts_clear();
+    cursor = 0;
+    s_next_batch = 0;
+    s_pending_cursor = -1;
+    g_end_of_results = false;
+    screen = SCR_LIST;
+
+    thumbs_reset();
+    bigview_reset();
+    save_reset();
+    s_empty_batches = 0;
+    if (!provider()->adult && sfw_query_blocked(current_tags)) {
+        g_end_of_results = true;
+        snprintf(g_status, sizeof(g_status), "that tag is blocked");
+        return;
+    }
+    start_request(false);
+}
+
+/* Moving past the loaded end requests one more 100-post batch. Existing
+   posts, thumbnails and the current big view stay alive while it loads. */
+static void load_next_batch(void)
+{
+    if (g_searching || g_end_of_results || post_count <= 0)
+        return;
+    start_request(true);
+}
+
+/* Load the next batch while the last few screens of this one are browsed, so
+   paging does not stop at every 100th post. A failed attempt is not repeated
+   for a while; moving past the end still retries at once. */
+#define PREFETCH_POSTS    (3 * PAGE_SIZE)
+#define PREFETCH_RETRY_MS 10000
+
+static void prefetch_pump(void)
+{
+    if (screen != SCR_LIST || cursor < post_count - PREFETCH_POSTS)
+        return;
+    if (s_append_unmet && platform_now_ms() - s_append_ms < PREFETCH_RETRY_MS)
+        return;
+    load_next_batch();
 }
 
 /* Tag input: the system software keyboard (swkbd applet) is the primary on
@@ -123,12 +208,76 @@ static void open_keyboard(void)
 
 static void go_home(void)
 {
+    /* Home is a real pre-search screen, not an implicit front-page query.
+       Cancel old work and drop result indices before clearing the list so no
+       late response or image transfer can refer to a different result set. */
+    cancel_search();
     current_tags[0] = 0;
-    do_search(); /* front page = the "home images" */
+    posts_clear();
+    cursor = 0;
+    s_next_batch = 0;
+    s_pending_cursor = -1;
+    g_end_of_results = false;
+    screen = SCR_HOME;
+    thumbs_reset();
+    bigview_reset();
+    g_status[0] = 0;
 }
 
-/* Pump the in-flight search. Runs every frame; on completion the result
-   replaces the post list and every cache is reset around it. */
+static void set_provider(int pv)
+{
+    cancel_search();
+    g_provider = pv;
+    sdata_set_provider(g_provider);
+    current_tags[0] = 0;
+    posts_clear();
+    cursor = 0;
+    s_next_batch = 0;
+    s_pending_cursor = -1;
+    g_end_of_results = false;
+    screen = SCR_HOME;
+    thumbs_reset();
+    bigview_reset();
+    save_reset();
+    snprintf(g_status, sizeof(g_status), "site: %s", provider_name());
+}
+
+/* On to the next site, passing over the adult ones unless they are on. */
+static void switch_provider(void)
+{
+    int pv = g_provider;
+    do
+        pv = (pv + 1) % PV_COUNT;
+    while (g_providers[pv].adult && !sdata_adult());
+    set_provider(pv);
+}
+
+/* The 18+ setting, on the home screen. Turning it on always goes through the
+   warning; turning it off is immediate and leaves an adult site. */
+static void toggle_adult(void)
+{
+    if (!sdata_adult()) {
+        g_adult_prompt = true;
+        return;
+    }
+    sdata_set_adult(false);
+    if (provider()->adult)
+        set_provider(0);
+    snprintf(g_status, sizeof(g_status), "18+ sites are off");
+}
+
+static void answer_adult_prompt(bool yes)
+{
+    g_adult_prompt = false;
+    if (!yes)
+        return;
+    sdata_set_adult(true);
+    snprintf(g_status, sizeof(g_status),
+             "18+ sites are on: press MINUS or tap the site name to change site");
+}
+
+/* Pump the in-flight search. A new query replaces the list; an appended
+   batch leaves all existing posts and caches untouched. */
 static void search_pump(void)
 {
     if (!s_search_dl)
@@ -138,14 +287,13 @@ static void search_pump(void)
     if (r == DL_MORE)
         return;
 
+    const bool append = s_append;
     if (r == DL_TIMEOUT) {
-        /* The stall watchdog handed the dl to the reaper; the worker still
-           owns it, so drop the pointer without reading anything. */
+        /* The stall watchdog handed the dl to the reaper; do not touch it. */
         s_search_dl = nullptr;
-        post_count = 0;
-        cursor = 0;
-        snprintf(g_status, sizeof(g_status), "search timed out");
         g_searching = false;
+        snprintf(g_status, sizeof(g_status), "%s",
+                 append ? "could not load more: timed out" : "search timed out");
         return;
     }
 
@@ -169,16 +317,18 @@ static void search_pump(void)
     s_search_dl = nullptr;
 
     if (r != DL_DONE || code != 200 || sz == 0) {
-        post_count = 0;
-        cursor = 0;
-        if (r == DL_ERR && err[0])
-            snprintf(g_status, sizeof(g_status), "search failed: %s", err);
-        else if (code != 200)
-            snprintf(g_status, sizeof(g_status), "search failed: http %ld",
-                     code);
-        else
-            snprintf(g_status, sizeof(g_status), "search failed: empty");
         g_searching = false;
+        if (code == 422 && provider()->api == API_DANBOORU)
+            snprintf(g_status, sizeof(g_status), "this site allows 2 tags");
+        else if (r == DL_ERR && err[0])
+            snprintf(g_status, sizeof(g_status), "%s: %s",
+                     append ? "could not load more" : "search failed", err);
+        else if (code != 200)
+            snprintf(g_status, sizeof(g_status), "%s: http %ld",
+                     append ? "could not load more" : "search failed", code);
+        else
+            snprintf(g_status, sizeof(g_status), "%s",
+                     append ? "could not load more: empty" : "search failed: empty");
         return;
     }
     if (!json) {
@@ -186,21 +336,62 @@ static void search_pump(void)
         snprintf(g_status, sizeof(g_status), "out of memory");
         return;
     }
-    parse_posts(json);
+
+    int received = 0;
+    int added = parse_posts(json, &received, !provider()->adult);
     free(json);
+    g_searching = false;
+    if (added < 0) {
+        /* parse_posts is transactional: a failed append leaves the old list. */
+        snprintf(g_status, sizeof(g_status), "out of memory");
+        return;
+    }
+
+    s_append_unmet = false;
+    s_next_batch++;
+    g_end_of_results = received < POST_BATCH_SIZE;
+
+    /* A whole batch can be filtered out. Go on to the next one, but not
+       through the site's entire archive. */
+    if (added > 0) {
+        s_empty_batches = 0;
+    } else if (!g_end_of_results) {
+        if (++s_empty_batches < MAX_EMPTY_BATCHES) {
+            start_request(append);
+            return;
+        }
+        g_end_of_results = true;
+    }
+
+    if (append) {
+        if (s_pending_cursor >= 0) {
+            if (s_pending_cursor < post_count)
+                cursor = s_pending_cursor;
+            else if (post_count > 0)
+                cursor = post_count - 1; /* a short final batch */
+            s_pending_cursor = -1;
+            if (post_count > 0)
+                bigview_request(cursor);
+        }
+        if (added == 0)
+            snprintf(g_status, sizeof(g_status), "end of results");
+        else
+            g_status[0] = 0;
+        return;
+    }
 
     cursor = 0;
+    screen = SCR_LIST;
     thumbs_reset();
     bigview_reset();
     save_reset();
-    bigview_request(cursor);
     sdata_hist_push(current_tags);
-    g_searching = false;
-
-    if (post_count == 0)
-        snprintf(g_status, sizeof(g_status), "no results");
-    else
+    if (post_count > 0) {
+        bigview_request(cursor);
         g_status[0] = 0;
+    } else {
+        snprintf(g_status, sizeof(g_status), "no results");
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -213,18 +404,31 @@ static void move_cursor(int delta)
         return;
 
     int c = cursor + delta;
+    if (c >= post_count && delta > 0 && !g_end_of_results) {
+        /* Remember the exact requested position. If this is the final short
+           batch, clamp to its last post when the response arrives. */
+        s_pending_cursor = c;
+        load_next_batch();
+        return;
+    }
+
     if (c < 0)
         c = 0;
     if (c > post_count - 1)
         c = post_count - 1;
     if (c != cursor) {
-        /* Move immediately. Waiting for all twelve thumbnails of the page
-           we are leaving made paging feel broken, and it bought nothing:
-           the LRU cache already keeps them, so coming back is instant,
-           and thumbs that are still in flight simply keep filling in. */
+        s_pending_cursor = -1; /* manual movement cancels a pending jump */
         cursor = c;
         bigview_request(cursor);
     }
+}
+
+/* The prompt saves whatever the cursor is on, so a jump still waiting for
+   the next batch must not move the cursor underneath it. */
+static void open_save_prompt(void)
+{
+    s_pending_cursor = -1;
+    g_save_prompt = true;
 }
 
 /* The stick reports every frame, so it needs its own repeat throttle;
@@ -292,15 +496,7 @@ static void handle_touch(int px, int py)
         open_keyboard();
         break;
     case UI_SITE:
-        g_provider = (g_provider + 1) % PV_COUNT;
-        sdata_set_provider(g_provider);
-        current_tags[0] = 0;
-        post_count = 0;
-        cursor = 0;
-        thumbs_reset();
-        bigview_reset();
-        save_reset();
-        snprintf(g_status, sizeof(g_status), "site: %s", provider_name());
+        switch_provider();
         break;
     case UI_HIST:
         if (sdata_hist_count() > 0) {
@@ -314,7 +510,18 @@ static void handle_touch(int px, int py)
     case UI_SOUND:
         music_toggle();
         break;
+    case UI_ADULT:
+        toggle_adult();
+        break;
+    case UI_ADULT_YES:
+        answer_adult_prompt(true);
+        break;
+    case UI_ADULT_NO:
+        answer_adult_prompt(false);
+        break;
     case UI_CELL:
+        /* A direct selection also cancels a jump waiting for the next batch. */
+        s_pending_cursor = -1;
         if (post >= 0 && post < post_count && post != cursor) {
             cursor = post;
             bigview_request(cursor);
@@ -322,7 +529,7 @@ static void handle_touch(int px, int py)
         break;
     case UI_BIGVIEW:
         if (post_count > 0)
-            g_save_prompt = true;
+            open_save_prompt();
         break;
     case UI_SAVE_SD:
         g_save_prompt = false;
@@ -380,6 +587,14 @@ static void handle_buttons(uint64_t down)
         if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X |
                     HidNpadButton_Y | HidNpadButton_Minus))
             g_album_notice = false;
+        return;
+    }
+
+    if (g_adult_prompt) {
+        if (down & HidNpadButton_B)
+            answer_adult_prompt(false);
+        else if (down & HidNpadButton_A)
+            answer_adult_prompt(true);
         return;
     }
 
@@ -443,48 +658,49 @@ static void handle_buttons(uint64_t down)
         return;
     }
 
-    if (down & HidNpadButton_A && post_count > 0)
-        g_save_prompt = true;
+    if (screen == SCR_LIST && (down & HidNpadButton_A) && post_count > 0)
+        open_save_prompt();
 
-    if (down & HidNpadButton_X)
+    if (screen == SCR_HOME && (down & HidNpadButton_ZR)) {
+        toggle_adult();
+        return;
+    }
+
+    /* nothing to save on the home screen, so A searches there like X */
+    if ((down & HidNpadButton_X) ||
+        (screen == SCR_HOME && (down & HidNpadButton_A)))
         open_keyboard();
 
-    /* like the other modals, history stays shut during a search: picking
-       an entry while one is in flight is a silent no-op */
-    if ((down & HidNpadButton_Y) && !g_searching && sdata_hist_count() > 0) {
+    /* history stays shut during a search, but not while more results of the
+       current one load in the background */
+    if ((down & HidNpadButton_Y) && (!g_searching || s_append) &&
+        sdata_hist_count() > 0) {
         g_hist_sel = 0;
         g_hist_open = true;
     }
 
-    if (down & HidNpadButton_B)
+    if (screen == SCR_LIST && (down & HidNpadButton_B))
         go_home();
 
-    if (down & HidNpadButton_Minus) {
-        g_provider = (g_provider + 1) % PV_COUNT;
-        sdata_set_provider(g_provider);
-        current_tags[0] = 0;
-        post_count = 0;
-        cursor = 0;
-        thumbs_reset();
-        bigview_reset();
-        save_reset();
-        snprintf(g_status, sizeof(g_status), "site: %s", provider_name());
+    if (down & HidNpadButton_Minus)
+        switch_provider();
+
+    if (screen == SCR_LIST) {
+        if (down & HidNpadButton_Up)
+            move_cursor(-GRID_COLS);
+        if (down & HidNpadButton_Down)
+            move_cursor(GRID_COLS);
+        if (down & HidNpadButton_Left)
+            move_cursor(-1);
+        if (down & HidNpadButton_Right)
+            move_cursor(1);
+        if (down & HidNpadButton_L)
+            move_cursor(-PAGE_SIZE);
+        if (down & HidNpadButton_R)
+            move_cursor(PAGE_SIZE);
+
+        stick_move();
     }
-
-    if (down & HidNpadButton_Up)
-        move_cursor(-GRID_COLS);
-    if (down & HidNpadButton_Down)
-        move_cursor(GRID_COLS);
-    if (down & HidNpadButton_Left)
-        move_cursor(-1);
-    if (down & HidNpadButton_Right)
-        move_cursor(1);
-    if (down & HidNpadButton_L)
-        move_cursor(-PAGE_SIZE);
-    if (down & HidNpadButton_R)
-        move_cursor(PAGE_SIZE);
-
-    stick_move();
 }
 
 /* ------------------------------------------------------------------ */
@@ -503,6 +719,12 @@ static void teardown(void)
     bigview_exit();
     save_exit();
     music_exit();
+    ui_exit();
+    if (s_romfs_ready) {
+        romfsExit();
+        s_romfs_ready = false;
+    }
+    posts_exit();
     sdata_exit();
     net_exit(); /* after every dl_t has been aborted */
     platform_exit();
@@ -526,14 +748,17 @@ int main(void)
     thumbs_init();
     bigview_init();
     save_init();
-    /* Audio is optional: a missing RomFS asset or audren failure must not
-       prevent the browser from starting. */
+    /* ROMFS is shared by the bundled music and home artwork. Keep one mount
+       for both so an audio failure cannot make the title artwork disappear. */
+    s_romfs_ready = R_SUCCEEDED(romfsInit());
+    /* Audio is optional: a missing OGG asset or audren failure must not
+       prevent the browser or the home artwork from starting. */
     music_init();
+    ui_init();
 
-    /* front page on launch: the 3DS had a title screen for this, but on
-       one screen an empty grid is indistinguishable from a broken app,
-       and the first successful load is also the proof that TLS works */
-    do_search();
+    /* Stay on the original title screen until the user explicitly searches
+       or switches providers. No network request is made at startup. */
+    screen = SCR_HOME;
 
     while (appletMainLoop()) {
         uint32_t frame_t0 = platform_now_ms();
@@ -551,6 +776,7 @@ int main(void)
         /* async pumps: search first so a finished result is visible the
            same frame, then the per-frame housekeeping */
         search_pump();
+        prefetch_pump();
         net_pump();
         thumbs_update(cursor);
         bigview_pump();

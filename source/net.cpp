@@ -7,7 +7,7 @@
 //
 // Received bytes land in one contiguous buffer with a read offset guarded by
 // a mutex; the worker appends, the main thread consumes. The unconsumed
-// portion is capped at DL_MAX_BUF (4 MiB), matching the 3DS original.
+// portion is capped (DL_MAX_BUF when streaming, DL_MAX_WHOLE otherwise).
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,10 +42,24 @@
 #define HTTP_USER_AGENT \
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/115.0"
 
-/* hard cap on the unconsumed receive buffer (the save streamer consumes via
-   dl_read while downloading, so it never comes close); full-size file_url
-   images stream to the SD card the same way */
-#define DL_MAX_BUF (4 * 1024 * 1024)
+/* Danbooru wants API clients to identify as such: it refuses its originals
+   to the browser string above. */
+#define HTTP_PLAIN_AGENT "booru-client/1.0"
+
+static const char* user_agent(const char* host)
+{
+    static const char zone[] = "donmai.us";
+    size_t n = strlen(host), z = sizeof(zone) - 1;
+    bool danbooru = n >= z && !strcasecmp(host + n - z, zone) &&
+                    (n == z || host[n - z - 1] == '.');
+    return danbooru ? HTTP_PLAIN_AGENT : HTTP_USER_AGENT;
+}
+
+/* Cap on the unconsumed receive buffer of a streaming transfer (a save).
+   Anything else is held whole until it is decoded. Originals shown in the big
+   view routinely exceed 4 MiB, so that limit is much higher. */
+#define DL_MAX_BUF   (4 * 1024 * 1024)
+#define DL_MAX_WHOLE (32 * 1024 * 1024)
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -56,8 +70,8 @@
 #define DL_POLL_SLICE_MS      100   /* cancel latency bound                 */
 #define DL_MAX_REDIRECTS      5     /* mirrors CURLOPT_MAXREDIRS            */
 
-/* svcGetSystemTick() runs at 1 MHz on Switch (1 tick = 1 us) */
-#define MS2TICKS(ms) ((uint64_t)(ms) * 1000ULL)
+/* The Switch 2 tick is 31.25 MHz, so let libounce convert. */
+#define MS2TICKS(ms) armNsToTicks((uint64_t)(ms) * 1000000ULL)
 
 /* Main-thread stall watchdog: a transfer that moves no bytes for this long
    is cancelled and abandoned with DL_TIMEOUT. The worker publishes its DNS
@@ -66,8 +80,12 @@
 #define DL_STALL_MS       60000
 
 const Provider g_providers[PV_COUNT] = {
-    { "safebooru.org", "safebooru.org" },
-    { "konachan.net",  "konachan.net"  },
+    { "safebooru.org", "safebooru.org", API_GELBOORU, false, "" },
+    { "konachan.net", "konachan.net", API_MOEBOORU, false, "" },
+    { "konachan.com", "konachan.com", API_MOEBOORU, true, "konachan.com_" },
+    { "yande.re", "yande.re", API_MOEBOORU, true, "yande.re_" },
+    { "danbooru.donmai.us", "danbooru.donmai.us", API_DANBOORU, true,
+      "danbooru_" },
 };
 
 static int provider_index(void)
@@ -78,14 +96,39 @@ static int provider_index(void)
     return i;
 }
 
+const Provider* provider(void)
+{
+    return &g_providers[provider_index()];
+}
+
 const char* net_host(void)
 {
-    return g_providers[provider_index()].host;
+    return provider()->host;
 }
 
 const char* provider_name(void)
 {
-    return g_providers[provider_index()].name;
+    return provider()->name;
+}
+
+bool net_resolve_url(const char* candidate, char* out, int outsz)
+{
+    if (!candidate || !out || outsz <= 0)
+        return false;
+
+    int n;
+    if (!strncmp(candidate, "//", 2))
+        n = snprintf(out, outsz, "https:%s", candidate);
+    else if (candidate[0] == '/')
+        n = snprintf(out, outsz, "https://%s%s", net_host(), candidate);
+    else
+        n = snprintf(out, outsz, "%s", candidate);
+
+    if (n < 0 || n >= outsz) {
+        out[0] = 0;
+        return false;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -99,6 +142,7 @@ struct dl_s
     std::atomic<int> state;  /* ST_*; worker writes, main reads via dl_pump */
     std::atomic<int> cancel; /* main -> worker: stop at the next check      */
     std::atomic<uint32_t> dns_cancel; /* published getaddrinfo cancel handle */
+    std::atomic<bool> streaming; /* full buffer: wait for dl_read, don't fail */
 
     /* svc tick of the worker's last successful I/O; the dl_pump stall
        watchdog compares it against now to spot a transfer stuck in DNS */
@@ -106,7 +150,7 @@ struct dl_s
 
     long code;        /* final HTTP status; written before state goes non-zero */
     char err[128];    /* failure reason;   written before state goes non-zero   */
-    char url[2304];   /* transfer URL; read by the worker once at startup       */
+    char url[NET_URL_CAP]; /* transfer URL; read by the worker once at startup */
 
     Mutex lock;       /* guards the buffer fields below                        */
     uint8_t* buf;
@@ -148,7 +192,7 @@ struct url_t
     bool port_explicit;
     char host[128];
     char port[8];    /* effective port as a string ("443"/"80"/custom) */
-    char path[2048]; /* path + query, always starts with '/'           */
+    char path[NET_URL_CAP]; /* path + query, always starts with '/'        */
 };
 
 static bool parse_url(const char* url, url_t* u)
@@ -169,14 +213,10 @@ static bool parse_url(const char* url, url_t* u)
     }
 
     const char* slash = strchr(p, '/');
-    const char* colon = strchr(p, ':');
-    const char* host_end;
-    if (slash && (!colon || colon < slash))
-        host_end = slash;
-    else if (colon && (!slash || colon < slash))
-        host_end = colon;
-    else
-        host_end = p + strlen(p);
+    const char* auth_end = slash ? slash : p + strlen(p);
+    /* only a ':' before the path is a port; image names may contain one */
+    const char* colon = (const char*)memchr(p, ':', (size_t)(auth_end - p));
+    const char* host_end = colon ? colon : auth_end;
 
     size_t hl = (size_t)(host_end - p);
     if (hl == 0 || hl >= sizeof(u->host))
@@ -184,8 +224,8 @@ static bool parse_url(const char* url, url_t* u)
     memcpy(u->host, p, hl);
     u->host[hl] = 0;
 
-    if (colon && colon < host_end) {
-        size_t pl = strlen(colon + 1);
+    if (colon) {
+        size_t pl = (size_t)(auth_end - (colon + 1));
         if (pl == 0 || pl >= sizeof(u->port))
             return false;
         memcpy(u->port, colon + 1, pl);
@@ -193,40 +233,54 @@ static bool parse_url(const char* url, url_t* u)
         u->port_explicit = true;
     }
 
+    int path_len;
     if (slash)
-        snprintf(u->path, sizeof(u->path), "%s", slash);
+        path_len = snprintf(u->path, sizeof(u->path), "%s", slash);
     else
-        snprintf(u->path, sizeof(u->path), "/");
+        path_len = snprintf(u->path, sizeof(u->path), "/");
+    if (path_len < 0 || (size_t)path_len >= sizeof(u->path))
+        return false;
     return true;
 }
 
 /* Resolve a redirect Location against the current URL (absolute, root-
-   relative or plain relative all handled). */
-static void resolve_location(const char* loc, const url_t* cur, char* out, size_t outsz)
+   relative or plain relative all handled). False means the result would not
+   fit; never turn that into a valid-looking but truncated request. */
+static bool resolve_location(const char* loc, const url_t* cur, char* out, size_t outsz)
 {
+    int n = 0;
     if (!strncasecmp(loc, "https://", 8) || !strncasecmp(loc, "http://", 7)) {
-        snprintf(out, outsz, "%s", loc);
-        return;
+        n = snprintf(out, outsz, "%s", loc);
+    } else {
+        const char* scheme = cur->https ? "https" : "http";
+        const char* colon = cur->port_explicit ? ":" : "";
+        const char* port = cur->port_explicit ? cur->port : "";
+
+        if (loc[0] == '/') {
+            n = snprintf(out, outsz, "%s://%s%s%s%s", scheme, cur->host,
+                         colon, port, loc);
+        } else {
+            /* Replace the last path segment. dir retains its trailing slash,
+               so do not add another one in the format string. */
+            char dir[NET_URL_CAP];
+            int dir_len = snprintf(dir, sizeof(dir), "%s", cur->path);
+            if (dir_len < 0 || (size_t)dir_len >= sizeof(dir))
+                return false;
+            char* ls = strrchr(dir, '/');
+            if (ls)
+                ls[1] = 0;
+            else
+                dir[0] = 0;
+            n = snprintf(out, outsz, "%s://%s%s%s%s%s", scheme, cur->host,
+                         colon, port, dir, loc);
+        }
     }
 
-    const char* scheme = cur->https ? "https" : "http";
-    const char* colon = cur->port_explicit ? ":" : "";
-    const char* port = cur->port_explicit ? cur->port : "";
-
-    if (loc[0] == '/') {
-        snprintf(out, outsz, "%s://%s%s%s%s", scheme, cur->host, colon, port, loc);
-        return;
+    if (n < 0 || (size_t)n >= outsz) {
+        out[0] = 0;
+        return false;
     }
-
-    /* relative reference: replace the last path segment */
-    char dir[2048];
-    snprintf(dir, sizeof(dir), "%s", cur->path);
-    char* ls = strrchr(dir, '/');
-    if (ls)
-        ls[1] = 0;
-    else
-        dir[0] = 0;
-    snprintf(out, outsz, "%s://%s%s%s/%s%s", scheme, cur->host, colon, port, dir, loc);
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -520,29 +574,43 @@ static bool ci_has(const char* hay, const char* needle)
 /* receive buffer (worker appends, main consumes)                      */
 /* ------------------------------------------------------------------ */
 
-/* 0 on success, -1 on overflow/OOM */
+/* 0 on success, -1 on overflow/OOM. A streaming transfer is never too large:
+   when the main thread falls behind (slow SD card, a decode, the system
+   keyboard) the worker waits here for room instead. */
 static int buf_append(dl_t* d, const uint8_t* data, uint32_t len)
 {
-    mutexLock(&d->lock);
+    const bool streaming = d->streaming.load();
+    const uint32_t limit = streaming ? DL_MAX_BUF : DL_MAX_WHOLE;
+    uint32_t need;
+    for (;;) {
+        mutexLock(&d->lock);
 
-    /* compact once at least half of the buffer has been consumed */
-    if (d->off > 0 && d->off * 2 >= d->cap) {
-        uint32_t rem = d->size - d->off;
-        memmove(d->buf, d->buf + d->off, rem);
-        d->size = rem;
-        d->off = 0;
+        /* compact once at least half of the buffer has been consumed, or
+           when the consumed part is the only room left */
+        if (d->off > 0 &&
+            (d->off * 2 >= d->cap || d->size + len > d->cap)) {
+            uint32_t rem = d->size - d->off;
+            memmove(d->buf, d->buf + d->off, rem);
+            d->size = rem;
+            d->off = 0;
+        }
+
+        need = d->size + len;
+        if (need <= d->cap || d->cap < limit)
+            break;
+        mutexUnlock(&d->lock);
+
+        if (!streaming || d->cancel.load(std::memory_order_relaxed))
+            return -1;
+        /* waiting on us, not on the network: keep the watchdog quiet */
+        d->last_tick.store(svcGetSystemTick(), std::memory_order_relaxed);
+        svcSleepThread(5 * 1000 * 1000);
     }
 
-    uint32_t need = d->size + len;
     if (need > d->cap) {
         uint32_t cap = d->cap ? d->cap : 32 * 1024;
-        while (need > cap) {
-            if (cap >= DL_MAX_BUF) {
-                mutexUnlock(&d->lock);
-                return -1;
-            }
+        while (need > cap)
             cap *= 2;
-        }
         uint8_t* nb = (uint8_t*)realloc(d->buf, cap);
         if (!nb) {
             mutexUnlock(&d->lock);
@@ -656,7 +724,7 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     bool redirect = false;
     bool overflow = false;
     int body_rc = CONN_OK;
-    char location[1024];
+    char location[NET_URL_CAP];
 
     struct addrinfo hints;
     struct addrinfo* ai = NULL;
@@ -665,6 +733,7 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     bool connected = false;
     uint32_t waited = 0;
     int cr;
+    int conn_errno;
     uint32_t dns_handle;
     int gai;
 
@@ -676,7 +745,7 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     int src;
 
     stream_t s;
-    char line[512];
+    char line[NET_URL_CAP];
 
     location[0] = 0;
 
@@ -728,9 +797,12 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
 
     /* --- connect, in 100 ms slices so cancel stays responsive --- */
     cr = connect(fd, ai->ai_addr, ai->ai_addrlen);
+    conn_errno = errno;
+    freeaddrinfo(ai);
+    ai = NULL;
     if (cr == 0) {
         connected = true;
-    } else if (errno == EINPROGRESS) {
+    } else if (conn_errno == EINPROGRESS) {
         while (waited < DL_CONNECT_TIMEOUT_MS) {
             if (d->cancel.load(std::memory_order_relaxed)) {
                 close(fd);
@@ -769,8 +841,6 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
         fail(d, 0, "connect failed");
         return ATT_FAIL;
     }
-    freeaddrinfo(ai);
-    ai = NULL;
 
     /* --- TLS setup (https only) --- */
     tls_ctx_init(&tc);
@@ -837,12 +907,13 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     snprintf(req, plen + 512,
              "GET %s HTTP/1.1\r\n"
              "Host: %s%s%s\r\n"
-             "User-Agent: " HTTP_USER_AGENT "\r\n"
+             "User-Agent: %s\r\n"
              "Accept: */*\r\n"
              "Connection: close\r\n"
              "\r\n",
              cur->path, cur->host,
-             cur->port_explicit ? ":" : "", cur->port_explicit ? cur->port : "");
+             cur->port_explicit ? ":" : "", cur->port_explicit ? cur->port : "",
+             user_agent(cur->host));
     src = conn_send(&c, req, strlen(req));
     free(req);
     req = NULL;
@@ -865,7 +936,8 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
     }
 
     for (;;) {
-        if (stream_readline(&s, line, sizeof(line)) < 0) {
+        int ll = stream_readline(&s, line, sizeof(line));
+        if (ll < 0) {
             fail_stream(d, &s, code);
             goto fail_tls;
         }
@@ -877,6 +949,12 @@ static int do_attempt(dl_t* d, url_t* cur, char* next_url, size_t next_sz)
             if (ci_has(line, "chunked"))
                 chunked = true;
         } else if (!strncasecmp(line, "location:", 9)) {
+            /* a full line buffer means the URL was cut short: following it
+               would request something else entirely */
+            if (ll >= (int)sizeof(line) - 1) {
+                fail(d, code, "redirect URL too long");
+                goto fail_tls;
+            }
             const char* v = line + 9;
             while (*v == ' ' || *v == '\t')
                 v++;
@@ -963,7 +1041,10 @@ done:
     tls_ctx_free(&tc);
 
     if (redirect) {
-        resolve_location(location, cur, next_url, next_sz);
+        if (!resolve_location(location, cur, next_url, next_sz)) {
+            fail(d, code, "redirect URL too long");
+            return ATT_FAIL;
+        }
         return ATT_REDIRECT;
     }
     if (body_rc != CONN_OK) {
@@ -975,6 +1056,8 @@ done:
     }
     d->code = code;
     d->err[0] = 0;
+    if (code != 200) /* dl_pump reports this as DL_ERR; say why */
+        snprintf(d->err, sizeof(d->err), "http %ld", code);
     d->state.store(ST_DONE);
     return ATT_OK;
 
@@ -992,7 +1075,7 @@ static void worker_run(dl_t* d)
         return;
     }
 
-    char next_url[2304];
+    char next_url[NET_URL_CAP];
     int redirects = 0;
 
     for (;;) {
@@ -1026,7 +1109,7 @@ static void worker_entry(void* arg)
 dl_t* dl_start(const char* url, bool gzip)
 {
     (void)gzip; /* this port never asks for compressed bodies */
-    if (!s_net_inited)
+    if (!s_net_inited || !url || strlen(url) >= NET_URL_CAP)
         return NULL;
 
     dl_t* d = (dl_t*)calloc(1, sizeof(*d));
@@ -1035,6 +1118,7 @@ dl_t* dl_start(const char* url, bool gzip)
     d->state.store(ST_RUNNING);
     d->cancel.store(0);
     d->dns_cancel.store(0);
+    d->streaming.store(false);
     mutexInit(&d->lock);
     snprintf(d->url, sizeof(d->url), "%s", url);
     d->last_tick.store(svcGetSystemTick());
@@ -1053,6 +1137,12 @@ dl_t* dl_start(const char* url, bool gzip)
     d->next_worker = s_workers;
     s_workers = d;
     return d;
+}
+
+void dl_set_streaming(dl_t* d)
+{
+    if (d)
+        d->streaming.store(true);
 }
 
 /* Reap cancelled transfers whose workers have finished. Every started worker
@@ -1091,9 +1181,11 @@ int dl_pump(dl_t* d)
            If no byte has moved for DL_STALL_MS, cancel the transfer (including
            an in-flight getaddrinfo) and hand it to the reaper; the caller gets
            DL_TIMEOUT and must NOT touch the dl_t again. */
-        if (svcGetSystemTick() -
-                d->last_tick.load(std::memory_order_relaxed) >
-            MS2TICKS(DL_STALL_MS)) {
+        /* Read last_tick first: the worker may store a newer one meanwhile,
+           and a "now" older than it would wrap to a huge stall. */
+        uint64_t last = d->last_tick.load(std::memory_order_acquire);
+        uint64_t now = svcGetSystemTick();
+        if (now > last && now - last > MS2TICKS(DL_STALL_MS)) {
             zombify(d);
             return DL_TIMEOUT;
         }

@@ -3,7 +3,7 @@
 // The 3DS original decoded JPEGs with libjpeg-turbo's integral scale
 // factors (1/1 .. 1/8) and used stb_image only for the camera path's
 // PNG/BMP inputs. The Switch 2 port decodes everything with stb_image
-// (JPEG/PNG/BMP; GIF is not supported and reports a clean error) and
+// (JPEG/PNG/BMP, and the first frame of a GIF) and
 // downscales with a box-halving + bilinear pass of our own, so every
 // format goes through one code path and the scaler is exact for any
 // target size instead of snapping to 1/8 steps.

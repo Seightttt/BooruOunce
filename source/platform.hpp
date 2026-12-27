@@ -14,7 +14,8 @@
 
 //--- lifecycle ----------------------------------------------------------------
 
-// Creates the window + framebuffer, configures the pad and the touchscreen.
+// Creates the window + framebuffer (1920x1080, or 1280x720 if that fails),
+// configures the pad and the touchscreen.
 // Returns false if the framebuffer could not be created (nothing can be
 // drawn then; the caller should exit).
 bool platform_init(void);
@@ -22,8 +23,8 @@ void platform_exit(void);
 
 //--- per-frame ----------------------------------------------------------------
 
-// Begins a frame: returns the framebuffer base and stride (pixels, not
-// bytes). Must be paired with platform_end() before the next frame.
+// Begins a frame: returns the framebuffer base (NULL if there is none).
+// Must be paired with platform_end() before the next frame.
 uint32_t* platform_begin(uint32_t* stride);
 void platform_end(void);
 
@@ -54,6 +55,11 @@ uint32_t platform_now_ms(void);
 
 //--- drawing (operate on the framebuffer from the current platform_begin) ----
 
+// All coordinates and sizes below are layout units (1280x720, app.hpp). The
+// framebuffer has more pixels than that, so images should be prepared at
+// platform_px() of the size they are shown at to use the full resolution.
+int platform_px(int layout);
+
 void draw_fill_rect(int x, int y, int w, int h, uint32_t color);
 void draw_rect_outline(int x, int y, int w, int h, int t, uint32_t color);
 
@@ -62,10 +68,8 @@ void draw_text(int x, int y, const char* s, uint32_t color, int scale);
 void draw_text_right(int right_x, int y, const char* s, uint32_t color, int scale);
 void draw_text_center(int center_x, int y, const char* s, uint32_t color, int scale);
 
-// Nearest-neighbour scaled blit, clipped to the screen.
-void draw_image(int x, int y, const uint32_t* src, int sw, int sh,
-                int dw, int dh);
-
-// Scales src to fit inside the box (keeping aspect) and centres it.
+// Fits src inside the box (keeping aspect) and centres it. A source already
+// sized with img_fit_dims() for platform_px() of the box is copied 1:1;
+// anything else is scaled with nearest-neighbour.
 void draw_image_fit(int x, int y, int box_w, int box_h,
                     const uint32_t* src, int sw, int sh);

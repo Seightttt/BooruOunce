@@ -9,12 +9,15 @@
 
 typedef enum {
     UI_NONE,
-    UI_HOME,        // home button: clear tags, front-page search
+    UI_HOME,        // home button: return to the pre-search title screen
     UI_SEARCHBAR,   // search bar tapped: open the keyboard
     UI_SITE,        // site button: cycle provider
     UI_HIST,        // history button
     UI_ABOUT,       // about button
     UI_SOUND,       // bottom-bar sound on/off button
+    UI_ADULT,       // home: the 18+ setting
+    UI_ADULT_YES,   // 18+ warning: turn it on
+    UI_ADULT_NO,    // 18+ warning: leave it off
     UI_CELL,        // thumbnail cell; *post gets the index
     UI_BIGVIEW,     // big view tapped: save prompt
     UI_SAVE_SD,     // save prompt: save the original to SD
@@ -25,6 +28,8 @@ typedef enum {
     UI_CLOSE,       // an overlay was dismissed
 } UiAction;
 
+void ui_init(void);   /* decode the two optional home artworks once */
+void ui_exit(void);
 void ui_draw(void);
 
 UiAction ui_touch(int px, int py, int* post, int* hist_row);

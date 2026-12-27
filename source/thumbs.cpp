@@ -38,7 +38,7 @@ typedef struct
     uint32_t stamp; /* ms timestamp for LRU / retry */
     uint8_t tries;  /* consecutive failures; past THUMB_MAX_TRIES this slot
                        stops holding up a page change */
-    uint32_t* px;   /* decoded RGBA8, THUMB_MAX_DIM-capped; NULL unless READY */
+    uint32_t* px;   /* decoded RGBA8, sized for THUMB_MAX_DIM; NULL unless READY */
     int w, h;
     dl_t* dl;
 } Slot;
@@ -88,17 +88,14 @@ static void build_url(int post, char* out, int outsz)
 {
     Post* p = &posts[post];
     if (p->preview[0]) {
-        if (!strncmp(p->preview, "//", 2))
-            snprintf(out, outsz, "https:%s", p->preview);
-        else if (p->preview[0] == '/')
-            snprintf(out, outsz, "https://%s%s", net_host(), p->preview);
-        else
-            snprintf(out, outsz, "%s", p->preview);
+        net_resolve_url(p->preview, out, outsz);
         return;
     }
-    snprintf(out, outsz,
-             "https://%s/thumbnails/%s/thumbnail_%s",
-             net_host(), p->directory, p->image);
+    int n = snprintf(out, outsz,
+                     "https://%s/thumbnails/%s/thumbnail_%s",
+                     net_host(), p->directory, p->image);
+    if (n < 0 || n >= outsz)
+        out[0] = 0;
 }
 
 /* Decode + downscale one thumbnail into a fresh slot-owned buffer. */
@@ -112,7 +109,8 @@ static bool decode_thumb(const uint8_t* jpg, uint32_t sz,
         return false;
 
     int dw = 0, dh = 0;
-    img_fit_dims(w, h, THUMB_MAX_DIM, THUMB_MAX_DIM, &dw, &dh);
+    const int max_px = platform_px(THUMB_MAX_DIM);
+    img_fit_dims(w, h, max_px, max_px, &dw, &dh);
 
     uint32_t* small = (uint32_t*)malloc((size_t)dw * dh * 4);
     if (!small) {
@@ -260,7 +258,7 @@ void thumbs_update(int cursor)
         Slot* nextq = pick_queued(cursor);
         if (!nextq)
             break;
-        char url[512];
+        char url[NET_URL_CAP];
         build_url(nextq->post, url, sizeof(url));
         nextq->dl = dl_start(url, false);
         nextq->st = nextq->dl ? T_ACTIVE : T_FAIL;

@@ -15,8 +15,12 @@ void bigview_abort(void);
 void bigview_request(int post);
 
 // Returns the decoded RGBA8 pixels for post (NULL unless ready) and its
-// dimensions. Valid until the next bigview_request()/reset().
+// dimensions. Valid until the next bigview_request()/reset()/pump().
 bool bigview_get(int post, const uint32_t** px, int* w, int* h);
+
+// The same for an enlarged copy of the post's thumbnail, to show until
+// bigview_get() has the real image. False if the thumbnail is not loaded.
+bool bigview_preview(int post, const uint32_t** px, int* w, int* h);
 
 bool bigview_busy(void);
 bool bigview_failed(void);

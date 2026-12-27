@@ -14,6 +14,7 @@
 static struct
 {
     int provider;
+    bool adult;
     bool albumwarn;
     int hist_n;
     char hist[SDATA_HIST_MAX][SDATA_TAGS];
@@ -34,6 +35,8 @@ void sdata_load(void)
         line[strcspn(line, "\r\n")] = 0;
         if (!strncmp(line, "provider=", 9)) {
             s.provider = atoi(line + 9);
+        } else if (!strncmp(line, "adult=", 6)) {
+            s.adult = atoi(line + 6) == 1;
         } else if (!strncmp(line, "albumwarn=", 10)) {
             s.albumwarn = atoi(line + 10) != 0;
         } else if (!strncmp(line, "hist=", 5) && s.hist_n < SDATA_HIST_MAX) {
@@ -53,6 +56,8 @@ void sdata_load(void)
     /* clamp to a valid provider index (crash-proof against corrupt saves) */
     if (s.provider < 0 || s.provider >= PV_COUNT)
         s.provider = 0;
+    if (g_providers[s.provider].adult && !s.adult)
+        s.provider = 0;
 }
 
 void sdata_pump(void)
@@ -68,6 +73,7 @@ void sdata_pump(void)
     if (!f)
         return; /* no SD: settings are best-effort, do not spin on it */
     fprintf(f, "provider=%d\n", s.provider);
+    fprintf(f, "adult=%d\n", s.adult ? 1 : 0);
     fprintf(f, "albumwarn=%d\n", s.albumwarn ? 1 : 0);
     for (int i = 0; i < s.hist_n; i++)
         fprintf(f, "hist=%s\n", s.hist[i]);
@@ -102,6 +108,19 @@ void sdata_set_provider(int pv)
     if (pv == s.provider)
         return;
     s.provider = pv;
+    s_dirty = true;
+}
+
+bool sdata_adult(void)
+{
+    return s.adult;
+}
+
+void sdata_set_adult(bool on)
+{
+    if (on == s.adult)
+        return;
+    s.adult = on;
     s_dirty = true;
 }
 

@@ -1,4 +1,4 @@
-# BooruOunce (SFW)
+# BooruOunce
 
 <p align="center">
   <img src="assets/thumb.png" alt="BooruOunce banner" width="640"/>
@@ -20,11 +20,22 @@ the system album API (`caps:su`).
 ## Features
 
 - **Two image boards** — switch between `safebooru.org` and `konachan.net`
-  with `MINUS` or the site button (both SFW).
+  with `MINUS` or the site button.
+- **Optional 18+ sites** — `konachan.com`, `yande.re` and
+  `danbooru.donmai.us` are hidden until the 18+ setting on the home screen
+  (`ZR`, or the button at the top left) is turned on and its warning is
+  confirmed. See [18+ sites](#18-sites).
+- **Pre-search home** — launch on the title screen; press `A` or `X`, or tap the
+  search button, to start a query. `B` returns here from the results screen.
 - **Tag search** — the system software keyboard (`swkbd` applet, with the
-  built-in on-screen QWERTY as a fallback), up to 100 posts per query.
+  built-in on-screen QWERTY as a fallback). Tags are sent as typed.
 - **Browse** — 3×4 thumbnail grid beside a large letterboxed view; D-pad,
-  left stick, L/R or touch to navigate.
+  left stick, L/R or touch to navigate. Results are appended in dynamic
+  100-post batches, so browsing continues beyond the first 100 posts / 9
+  screens instead of stopping at a fixed list.
+- **Full-size view** — drawn at 1920×1080. The thumbnail is shown enlarged
+  at once, then replaced by the sample, and by the original file when there
+  is no sample or it is too small to fill the view.
 - **Save to SD** (`A` → SD card) — streams the untouched original to
   `sdmc:/switch/booruounce/` with no size limit (nothing large is ever
   held in RAM).
@@ -47,16 +58,17 @@ the system album API (`caps:su`).
 
 | Button | Action |
 | ------ | ------ |
-| A | Open save prompt / confirm "save to SD" / GO in keyboard |
+| A | Search (home screen) / open save prompt / confirm "save to SD" / GO in keyboard |
 | X | Open keyboard (search) / confirm "save to album" |
-| B | Clear tags + front page / cancel prompt / close overlays |
+| B | Return to pre-search home / cancel prompt / close overlays |
 | Y | Search history / confirm "save to avatar folder" in the save prompt |
 | ZL | Toggle the original background music |
-| MINUS | Switch board (safebooru.org ↔ konachan.net) |
+| ZR | 18+ sites on/off (home screen) |
+| MINUS | Switch board |
 | PLUS | Exit |
 | D-Pad | Move selection (±1 / ±3) |
 | Left stick | Analog selection (dominant axis) |
-| L / R | Previous / next page |
+| L / R | Previous / next 12-post screen; moving past the loaded end fetches the next 100-post batch |
 | Touch | Tap buttons, thumbnails, history rows |
 
 ## Building
@@ -99,9 +111,21 @@ That way, if one API falls or becomes outdated, the other serves as a
 backup. In this case, Konachan is the backup, as it holds less images than
 Safebooru.
 
-NO PLAN IS MADE TO SUPPORT OTHER PROVIDERS. We plan to keep this app fully
-SFW in order to comply with Universal-DB's guidelines. If you want to fork
-the repo and add your own provider support; you're free to do so.
+## 18+ sites
+
+These boards host explicit images, so they are off by default. The
+setting is stored in `sdmc:/switch/booruounce/save.dat`; turning it off also
+switches back to Safebooru.
+
+| Site | Notes |
+| ---- | ----- |
+| `konachan.com` | The 18+ counterpart of `konachan.net` |
+| `yande.re` | Some originals are WebP: the view shows the JPEG sample, saving to SD keeps the WebP |
+| `danbooru.donmai.us` | At most 2 tags per search without an account; videos can be saved but not shown |
+
+Gelbooru and rule34.xxx are not included because their APIs need an account
+key. A new board is one line in the provider table in `source/net.cpp` if it
+uses one of the three supported API types.
 
 ## Credits
 

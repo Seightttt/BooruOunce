@@ -11,11 +11,13 @@
 //   |         (fit, letterbox)       |  [ ][ ][ ]   thumbnail grid |
 //   |                                |  [ ][ ][ ]                  |
 //   +--------------------------------+-----------------------------+
-//   | page 1/9  post 3/100      hints: A save  X search  Y hist    |  bottom bar
+//   | page 1/N  post 3/N        hints: A save  X search  Y hist    |  bottom bar
 //   +--------------------------------------------------------------+
 //
 // Everything is drawn in software into a linear RGBA8 framebuffer
 // (platform.hpp); pixel format is little-endian 0xAABBGGRR in a u32.
+// The constants below are 1280x720 layout units, which are also what the
+// touchscreen reports. The framebuffer itself is 1920x1080.
 
 #pragma once
 
@@ -23,8 +25,42 @@
 
 //--- screen -------------------------------------------------------------------
 
+typedef enum { SCR_HOME, SCR_LIST } Screen;
+
 constexpr int SCREEN_W = 1280;
 constexpr int SCREEN_H = 720;
+
+// Pre-search title layout, based on assets/sc1.png. The original 400x240
+// artwork is drawn at 2x; the lower half carries the app/provider labels,
+// a large touch search button and Switch 2 control hints.
+constexpr int HOME_ART_X = 240;
+constexpr int HOME_ART_Y = 0;
+constexpr int HOME_ART_W = 800;
+constexpr int HOME_ART_H = 480;
+constexpr int HOME_TITLE_Y = 492;
+constexpr int HOME_SITE_X = 490;
+constexpr int HOME_SITE_Y = 544;
+constexpr int HOME_SITE_W = 300;
+constexpr int HOME_SITE_H = 36;
+constexpr int HOME_SEARCH_X = 340;
+constexpr int HOME_SEARCH_Y = 588;
+constexpr int HOME_SEARCH_W = 600;
+constexpr int HOME_SEARCH_H = 56;
+constexpr int HOME_HIST_X = 40;
+constexpr int HOME_HIST_Y = 620;
+constexpr int HOME_HIST_S = 64;
+constexpr int HOME_ABOUT_X = 1176;
+constexpr int HOME_ABOUT_Y = 620;
+constexpr int HOME_ABOUT_S = 64;
+constexpr int HOME_SND_X = 1160;
+constexpr int HOME_SND_Y = 16;
+constexpr int HOME_SND_W = 90;
+constexpr int HOME_SND_H = 28;
+constexpr int HOME_ADULT_X = 30;
+constexpr int HOME_ADULT_Y = 16;
+constexpr int HOME_ADULT_W = 130;
+constexpr int HOME_ADULT_H = 28;
+constexpr int HOME_FOOTER_Y = 684;
 
 //--- top bar ------------------------------------------------------------------
 
@@ -66,8 +102,8 @@ constexpr int GRID_COLS  = 3;
 constexpr int GRID_ROWS  = 4;
 constexpr int PAGE_SIZE  = GRID_COLS * GRID_ROWS; // 12, matches the API page
 
-// thumbnail pixel budget: the cell interior is 148x148, decoded thumbs are
-// capped just below that so the border always shows
+// thumbnail size: the cell interior is 148x148, thumbs are capped just
+// below that so the border always shows
 constexpr int THUMB_MAX_DIM = 144;
 
 //--- bottom bar ---------------------------------------------------------------
@@ -110,11 +146,14 @@ constexpr uint32_t COL_SEL_FILL = COL(203, 224, 244);
 
 extern int cursor;                 // index of the selected post
 extern char current_tags[128];     // tag string being searched / edited
-extern char g_status[256];         // one-line status shown in the top bar
+extern Screen screen;              // title/home or results/list
+extern char g_status[256];         // one-line status shown in the current screen
 extern int g_provider;             // index into the provider table (net.hpp)
 extern bool g_searching;           // a search transfer is in flight
+extern bool g_end_of_results;      // the last batch was short (or empty)
 extern bool g_save_prompt;         // save-destination dialog open
 extern bool g_about_open;          // about overlay open
+extern bool g_adult_prompt;        // 18+ warning open
 extern bool g_hist_open;           // search-history overlay open
 extern int g_hist_sel;             // highlighted history row
 extern bool g_album_notice;        // first-album-save notice open

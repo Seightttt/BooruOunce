@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <cctype>
 #include <sys/stat.h>
 
 #include <switch.h>
@@ -39,9 +40,10 @@ static struct
     dl_t* dl;
     FILE* fp;
     uint32_t bytes; /* total written */
-    char path[256];
-    char url[512]; /* source URL, embedded in the album user data */
-} s = { SAVE_IDLE, SAVE_DEST_SD, nullptr, nullptr, 0, "", "" };
+    char path[256]; /* final name; only a complete download gets it */
+    char part[264]; /* file being written, "" when there is none */
+    char url[NET_URL_CAP]; /* source URL, embedded in the album user data */
+} s = { SAVE_IDLE, SAVE_DEST_SD, nullptr, nullptr, 0, "", "", "" };
 
 /* latched on the first successful album save of this session */
 static bool s_album_notice = false;
@@ -77,7 +79,9 @@ void save_init(void)
     capssuInitialize();
 }
 
-static void finish(bool keep)
+/* Release the transfer and delete whatever it was still writing. A finished
+   save has already been renamed away, so this never touches one. */
+static void finish(void)
 {
     if (s.fp) {
         fclose(s.fp);
@@ -87,13 +91,15 @@ static void finish(bool keep)
         dl_abort(s.dl);
         s.dl = nullptr;
     }
-    if (!keep && s.path[0])
-        remove(s.path);
+    if (s.part[0]) {
+        remove(s.part);
+        s.part[0] = 0;
+    }
 }
 
 void save_exit(void)
 {
-    finish(true);
+    finish();
     s.st = SAVE_IDLE;
     capssuExit();
 }
@@ -101,7 +107,7 @@ void save_exit(void)
 void save_reset(void)
 {
     if (s.st == SAVE_ACTIVE)
-        finish(false);
+        finish();
     s.st = SAVE_IDLE;
 }
 
@@ -118,6 +124,23 @@ uint32_t save_bytes(void)
 /* ------------------------------------------------------------------ */
 /* SD-card target: the untouched original, sanitized filename          */
 /* ------------------------------------------------------------------ */
+
+/* Extension of the file a URL points at, or "dat" if it has none. */
+static void url_ext(const char* url, char* out, int outsz)
+{
+    const char* end = url + strcspn(url, "?#");
+    const char* dot = end;
+    while (dot > url && dot[-1] != '.' && dot[-1] != '/')
+        dot--;
+    int n = (int)(end - dot);
+    bool ok = dot > url && dot[-1] == '.' && n > 0 && n < outsz && n <= 5;
+    for (int i = 0; ok && i < n; i++)
+        ok = isalnum((unsigned char)dot[i]);
+    if (ok)
+        snprintf(out, outsz, "%.*s", n, dot);
+    else
+        snprintf(out, outsz, "dat");
+}
 
 static void build_sd_path(int post, SaveDest dest, char* out, int outsz)
 {
@@ -136,8 +159,12 @@ static void build_sd_path(int post, SaveDest dest, char* out, int outsz)
             c = '_';
         name[o++] = (char)c;
     }
-    if (o == 0)
-        o = snprintf(name, sizeof(name), "%u.dat", p->id);
+    if (o == 0) { /* only the Gelbooru API has an image field */
+        char ext[8];
+        url_ext(p->file, ext, sizeof(ext));
+        o = snprintf(name, sizeof(name), "%s%u.%s", provider()->save_prefix,
+                     p->id, ext);
+    }
     name[o] = 0;
 
     const char* dir = dest == SAVE_DEST_AVATAR ? AVATAR_DIR : SAVE_DIR;
@@ -146,12 +173,7 @@ static void build_sd_path(int post, SaveDest dest, char* out, int outsz)
 
 static void resolve(const char* cand, char* out, int outsz)
 {
-    if (!strncmp(cand, "//", 2))
-        snprintf(out, outsz, "https:%s", cand);
-    else if (cand[0] == '/')
-        snprintf(out, outsz, "https://%s%s", net_host(), cand);
-    else
-        snprintf(out, outsz, "%s", cand);
+    net_resolve_url(cand, out, outsz);
 }
 
 /* The SD target gets the untouched original - that is the whole point of
@@ -164,9 +186,11 @@ static void build_url(int post, char* out, int outsz)
         return;
     }
     if (p->image[0]) {
-        snprintf(out, outsz,
-                 "https://%s/images/%s/%s",
-                 net_host(), p->directory, p->image);
+        int n = snprintf(out, outsz,
+                         "https://%s/images/%s/%s",
+                         net_host(), p->directory, p->image);
+        if (n < 0 || n >= outsz)
+            out[0] = 0;
         return;
     }
     out[0] = 0;
@@ -177,8 +201,18 @@ void save_request(int post, SaveDest dest)
     if (s.st == SAVE_ACTIVE || post < 0 || post >= post_count)
         return;
 
-    char url[512];
+    char url[NET_URL_CAP];
     build_url(post, url, sizeof(url));
+    if (dest == SAVE_DEST_ALBUM && url[0] && !url_viewable(url)) {
+        /* the album needs pixels: use the sample of a WebP original */
+        if (!url_viewable(posts[post].sample)) {
+            set_err("file type not supported");
+            s.st = SAVE_ERR;
+            mark_done();
+            return;
+        }
+        resolve(posts[post].sample, url, sizeof(url));
+    }
     if (!url[0]) {
         set_err("no download url for this post");
         s.st = SAVE_ERR;
@@ -193,11 +227,16 @@ void save_request(int post, SaveDest dest)
         s.fp = nullptr;
     }
     s.path[0] = 0;
+    s.part[0] = 0;
 
     if (dest == SAVE_DEST_SD || dest == SAVE_DEST_AVATAR) {
+        /* download beside the final name: saving a post again must not
+           destroy the good copy when the second download fails */
         build_sd_path(post, dest, s.path, sizeof(s.path));
-        s.fp = fopen(s.path, "wb");
+        snprintf(s.part, sizeof(s.part), "%s.part", s.path);
+        s.fp = fopen(s.part, "wb");
         if (!s.fp) {
+            s.part[0] = 0;
             snprintf(s_err, sizeof(s_err), "cannot write to %s",
                      dest == SAVE_DEST_AVATAR ? AVATAR_DIR : SAVE_DIR);
             s.st = SAVE_ERR;
@@ -208,9 +247,10 @@ void save_request(int post, SaveDest dest)
         /* stage the original, then convert from the file: buffering the
            whole transfer in RAM was the reason big originals failed on
            the 3DS, and the album canvas needs the pixels anyway */
-        snprintf(s.path, sizeof(s.path), "%s", ALBUM_TMP);
-        s.fp = fopen(s.path, "wb");
+        snprintf(s.part, sizeof(s.part), "%s", ALBUM_TMP);
+        s.fp = fopen(s.part, "wb");
         if (!s.fp) {
+            s.part[0] = 0;
             set_err("cannot write album temp file");
             s.st = SAVE_ERR;
             mark_done();
@@ -225,11 +265,12 @@ void save_request(int post, SaveDest dest)
     s.dl = dl_start(url, false);
     if (!s.dl) {
         set_err("download could not start");
-        finish(false);
+        finish();
         s.st = SAVE_ERR;
         mark_done();
         return;
     }
+    dl_set_streaming(s.dl);
     s.st = SAVE_ACTIVE;
 }
 
@@ -240,7 +281,7 @@ static bool album_commit(void)
     char err[96] = "";
     int iw = 0, ih = 0;
     uint32_t* canvas = img_decode_file_letterbox(
-        s.path, SCREEN_W, SCREEN_H, COL_VIEW, &iw, &ih, err, sizeof(err));
+        s.part, SCREEN_W, SCREEN_H, COL_VIEW, &iw, &ih, err, sizeof(err));
     if (!canvas) {
         set_err(err[0] ? err : "cannot decode staged image");
         return false;
@@ -248,7 +289,7 @@ static bool album_commit(void)
 
     /* the album entry keeps the source URL as user data, so a photo in
        the album can always be traced back to its post */
-    char userdata[0x400];
+    char userdata[NET_URL_CAP + 1];
     size_t udlen = strlen(s.url);
     if (udlen > sizeof(userdata) - 1)
         udlen = sizeof(userdata) - 1;
@@ -288,7 +329,7 @@ void save_pump(void)
         while ((n = dl_read(s.dl, scratch, sizeof(scratch))) > 0) {
             if (fwrite(scratch, 1, n, s.fp) != n) {
                 set_err("SD write failed");
-                finish(false);
+                finish();
                 s.st = SAVE_ERR;
                 mark_done();
                 return;
@@ -298,45 +339,37 @@ void save_pump(void)
     }
 
     if (r == DL_DONE) {
-        if (s.fp) {
-            fclose(s.fp);
-            s.fp = nullptr;
-        }
-        bool ok;
-        if (s.dest == SAVE_DEST_ALBUM) {
+        /* a full card may only show up when the last bytes are flushed */
+        bool ok = s.fp && fclose(s.fp) == 0;
+        s.fp = nullptr;
+        if (!ok) {
+            set_err("SD write failed");
+        } else if (s.bytes == 0) {
+            ok = false;
+            set_err("download was empty");
+        } else if (s.dest == SAVE_DEST_ALBUM) {
             ok = album_commit();
-            if (!ok && !s_err[0])
-                set_err("album conversion failed");
         } else {
-            ok = s.bytes > 0;
+            remove(s.path); /* rename does not replace on Horizon */
+            ok = rename(s.part, s.path) == 0;
             if (!ok)
-                set_err("download was empty");
+                set_err("cannot rename the saved file");
+            s.part[0] = 0; /* complete either way: never delete it */
         }
-        if (s.dl) {
-            dl_abort(s.dl);
-            s.dl = nullptr;
-        }
-        if (!ok)
-            remove(s.path); /* don't leave a broken file behind */
+        finish();
         s.st = ok ? SAVE_OK : SAVE_ERR;
         mark_done();
         if (ok && s.dest == SAVE_DEST_ALBUM)
             s_album_notice = true;
     } else if (r == DL_ERR) {
         set_err(dl_err(s.dl));
-        finish(false); /* remove partial file */
+        finish(); /* remove partial file */
         s.st = SAVE_ERR;
         mark_done();
     } else if (r == DL_TIMEOUT) {
-        /* The reaper owns the dl now, and finish() would dl_abort it - so
-           close the file and clean up by hand instead. */
-        if (s.fp) {
-            fclose(s.fp);
-            s.fp = nullptr;
-        }
+        /* The reaper owns the dl now, and finish() must not dl_abort it. */
         s.dl = nullptr;
-        if (s.path[0])
-            remove(s.path);
+        finish();
         set_err("download timed out");
         s.st = SAVE_ERR;
         mark_done();
