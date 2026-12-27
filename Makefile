@@ -17,8 +17,8 @@ include $(DEVKITPRO)/libounce/switch2_rules
 # SOURCES is a list of directories containing source code
 #
 # APP_TITLE / APP_AUTHOR / APP_VERSION are stored in the .nacp file.
-# The icon falls back to $(LIBNX)/default_icon.jpg (libounce/default_icon.jpg)
-# unless an icon.jpg exists in this folder.
+# APP_ICON selects the image embedded in the NRO; it can still be overridden
+# on the make command line. Otherwise libounce supplies default_icon.jpg.
 #---------------------------------------------------------------------------------
 TARGET		:=	booruounce
 BUILD		:=	build
@@ -27,6 +27,7 @@ SOURCES		:=	source
 APP_TITLE	:=	BooruOunce
 APP_AUTHOR	:=	Misakii-P / Seightttt
 APP_VERSION	:=	1.0.0
+APP_ICON	:=	$(TOPDIR)/booruounce.png
 
 #---------------------------------------------------------------------------------
 # options for code generation
