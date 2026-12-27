@@ -20,8 +20,8 @@ the system album API (`caps:su`).
 
 - **Two image boards** — switch between `safebooru.org` and `konachan.net`
   with `MINUS` or the site button (both SFW).
-- **Tag search** — an on-screen QWERTY keyboard (homebrew has no system
-  keyboard), up to 100 posts per query.
+- **Tag search** — the system software keyboard (`swkbd` applet, with the
+  built-in on-screen QWERTY as a fallback), up to 100 posts per query.
 - **Browse** — 3×4 thumbnail grid beside a large letterboxed view; D-pad,
   left stick, L/R or touch to navigate.
 - **Save to SD** (`A` → SD card) — streams the untouched original to
