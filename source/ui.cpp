@@ -18,6 +18,7 @@
 #include "thumbs.hpp"
 #include "bigview.hpp"
 #include "save.hpp"
+#include "music.hpp"
 #include "sdata.hpp"
 #include "keyboard.hpp"
 #include "platform.hpp"
@@ -29,10 +30,11 @@
 #define SP_H 300
 #define SP_X ((SCREEN_W - SP_W) / 2)
 #define SP_Y ((SCREEN_H - SP_H) / 2)
-#define SP_SD_X    (SP_X + 40)
-#define SP_AL_X    (SP_X + 340)
+#define SP_SD_X    (SP_X + 30)
+#define SP_AV_X    (SP_X + 230)
+#define SP_AL_X    (SP_X + 430)
 #define SP_BTN_Y   (SP_Y + 90)
-#define SP_BTN_W   260
+#define SP_BTN_W   180
 #define SP_BTN_H   90
 #define SP_CA_X    (SP_X + 190)
 #define SP_CA_Y    (SP_Y + 210)
@@ -231,9 +233,18 @@ static void draw_botbar(void)
     }
     draw_text(10, ty(BOTBAR_Y, BOTBAR_H, 1), left, COL_TEXT, 1);
 
-    draw_text_right(SCREEN_W - 10, ty(BOTBAR_Y, BOTBAR_H, 1),
+    draw_text_right(SND_X - 10, ty(BOTBAR_Y, BOTBAR_H, 1),
                     "A save  X search  Y hist  B home  - site  + quit",
                     COL_DIM, 1);
+
+    const bool sound_ready = music_available();
+    const char* sound_label = !sound_ready ? "SND N/A"
+                                           : (music_on() ? "SND ON" : "SND OFF");
+    draw_fill_rect(SND_X, SND_Y, SND_W, SND_H,
+                   sound_ready && music_on() ? COL_SEL_FILL : COL_BTN);
+    draw_rect_outline(SND_X, SND_Y, SND_W, SND_H, 2, COL_LINE);
+    draw_text_center(SND_X + SND_W / 2, ty(SND_Y, SND_H, 1), sound_label,
+                     sound_ready && music_on() ? COL_TEXT : COL_DIM, 1);
 }
 
 //--- overlays ------------------------------------------------------------------------
@@ -255,9 +266,16 @@ static void draw_save_prompt(void)
     draw_text_center(SP_SD_X + SP_BTN_W / 2, SP_BTN_Y + 56,
                      "original file", COL_DIM, 1);
 
+    draw_fill_rect(SP_AV_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H, COL_BTN);
+    draw_rect_outline(SP_AV_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H, 2, COL_LINE);
+    draw_text_center(SP_AV_X + SP_BTN_W / 2, SP_BTN_Y + 22, "AVATAR",
+                     COL_TEXT, 2);
+    draw_text_center(SP_AV_X + SP_BTN_W / 2, SP_BTN_Y + 56,
+                     "avatars/booruounce", COL_DIM, 1);
+
     draw_fill_rect(SP_AL_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H, COL_BTN);
     draw_rect_outline(SP_AL_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H, 2, COL_LINE);
-    draw_text_center(SP_AL_X + SP_BTN_W / 2, SP_BTN_Y + 22, "SYSTEM ALBUM",
+    draw_text_center(SP_AL_X + SP_BTN_W / 2, SP_BTN_Y + 22, "ALBUM",
                      COL_TEXT, 2);
     draw_text_center(SP_AL_X + SP_BTN_W / 2, SP_BTN_Y + 56,
                      "to the album", COL_DIM, 1);
@@ -268,7 +286,7 @@ static void draw_save_prompt(void)
                      COL_TEXT, 1);
 
     draw_text_center(SP_X + SP_W / 2, SP_Y + SP_H - 24,
-                     "A: SD   X: album   B: cancel", COL_DIM, 1);
+                     "A: SD   Y: avatar   X: album   B: cancel", COL_DIM, 1);
 }
 
 static void draw_hist(void)
@@ -317,9 +335,10 @@ static void draw_about(void)
         "sites: safebooru.org / konachan.net",
         "SFW content only",
         "",
-        "saves: SD card or the system album",
+        "saves: SD, avatar folder or system album",
+        "music: original Booru3DS loop (ZL toggles)",
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         draw_text_center(AB_X + AB_W / 2, y, lines[i], COL_TEXT, 1);
         y += 30;
     }
@@ -382,6 +401,8 @@ UiAction ui_touch(int px, int py, int* post, int* hist_row)
     if (g_save_prompt) {
         if (in_rect(px, py, SP_SD_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H))
             return UI_SAVE_SD;
+        if (in_rect(px, py, SP_AV_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H))
+            return UI_SAVE_AVATAR;
         if (in_rect(px, py, SP_AL_X, SP_BTN_Y, SP_BTN_W, SP_BTN_H))
             return UI_SAVE_ALBUM;
         // cancel button, or anywhere off the buttons: the dialog closes
@@ -416,6 +437,8 @@ UiAction ui_touch(int px, int py, int* post, int* hist_row)
         return UI_HIST;
     if (in_rect(px, py, ABOUT_X, ABOUT_Y, ABOUT_S, ABOUT_S))
         return UI_ABOUT;
+    if (in_rect(px, py, SND_X, SND_Y, SND_W, SND_H))
+        return UI_SOUND;
 
     if (px >= GRID_X && py >= GRID_Y) {
         int col = (px - GRID_X) / CELL_W;

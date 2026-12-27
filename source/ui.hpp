@@ -14,9 +14,11 @@ typedef enum {
     UI_SITE,        // site button: cycle provider
     UI_HIST,        // history button
     UI_ABOUT,       // about button
+    UI_SOUND,       // bottom-bar sound on/off button
     UI_CELL,        // thumbnail cell; *post gets the index
     UI_BIGVIEW,     // big view tapped: save prompt
     UI_SAVE_SD,     // save prompt: save the original to SD
+    UI_SAVE_AVATAR, // save prompt: save the original to the avatar folder
     UI_SAVE_ALBUM,  // save prompt: save to the system album
     UI_SAVE_CANCEL, // save prompt: cancel
     UI_HIST_ROW,    // history row tapped; *hist_row gets the index

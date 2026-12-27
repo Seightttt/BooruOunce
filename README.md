@@ -7,8 +7,9 @@
 A booru image board browser for the **Nintendo Switch 2**, written in C++ for
 [kaiHEN](https://github.com/ouncebrew/kaihen) homebrew. Browse Safebooru or
 Konachan, pick posts from a thumbnail grid, view them full size, and save
-the original to your SD card — or straight into the **Nintendo Switch 2
-system album**.
+the original to your SD card, a local avatar folder, or straight into the
+**Nintendo Switch 2 system album**. The original Booru3DS music loops in the
+background and can be muted at any time.
 
 This is a port of [Booru3DS](https://github.com/Misakii-P/Booru3DS) by
 Misakii-P (MIT), rebuilt for Switch 2: the whole UI is software-rendered
@@ -27,12 +28,18 @@ the system album API (`caps:su`).
 - **Save to SD** (`A` → SD card) — streams the untouched original to
   `sdmc:/switch/booruounce/` with no size limit (nothing large is ever
   held in RAM).
+- **Save to avatar folder** (`A` → `Y`) — streams the untouched original to
+  `sdmc:/avatars/booruounce/`. This is only a local image export; it does not
+  change profile pictures, online accounts, or any other app.
 - **Save to album** (`A` → system album) — the original is letterboxed onto
   a 1280×720 canvas and added to the system album via `caps:su`, with the
   source URL embedded in the album entry's user data so every photo can be
   traced back to its post.
 - **Search history** — up to 8 queries persist on the SD card and can be
   reopened anytime with `Y` or the history button.
+- **Original music** — the Booru3DS `bgm.ogg` is embedded in the NRO and
+  looped through Switch 2 audren. Use `ZL` or the bottom-bar sound button to
+  toggle it.
 - **Touch** — every button, thumbnail and overlay is tappable; coordinates
   map 1:1 to the 1280×720 screen.
 
@@ -43,7 +50,8 @@ the system album API (`caps:su`).
 | A | Open save prompt / confirm "save to SD" / GO in keyboard |
 | X | Open keyboard (search) / confirm "save to album" |
 | B | Clear tags + front page / cancel prompt / close overlays |
-| Y | Search history |
+| Y | Search history / confirm "save to avatar folder" in the save prompt |
+| ZL | Toggle the original background music |
 | MINUS | Switch board (safebooru.org ↔ konachan.net) |
 | PLUS | Exit |
 | D-Pad | Move selection (±1 / ±3) |
@@ -54,8 +62,8 @@ the system album API (`caps:su`).
 ## Building
 
 Requires devkitPro with the Switch 2 toolchain: **libounce** (from the
-kaiHEN `ounce-devkit` repo) and **mbedTLS** from the Switch portlibs
-(`switch-mbedtls`):
+kaiHEN `ounce-devkit` repo), **mbedTLS**, and the Switch portlibs' Vorbis
+libraries (`switch-vorbis` / `switch-ogg`):
 
 ```sh
 export DEVKITPRO=/opt/devkitpro
@@ -77,11 +85,13 @@ through `caps:su` (the same service the system screenshot button uses):
 - The first album save of an install shows a one-time notice explaining
   this; the flag persists in `sdmc:/switch/booruounce/save.dat`.
 
-## No audio
+## Audio
 
-The 3DS original had BGM and SFX. This port ships without audio in v1 —
-the romfs audio assets and the audio modules were dropped rather than
-ported.
+The original Booru3DS `romfs/bgm.ogg` is embedded in the NRO. At startup it is
+decoded with libvorbis and resampled to 48 kHz PCM for audren; the resulting
+buffer loops without another download. `ZL` and the `SND ON/OFF` touch button
+mute and unmute it. Audio initialization is optional, so the browser remains
+usable if audren or the bundled asset is unavailable.
 
 ## Two different providers
 

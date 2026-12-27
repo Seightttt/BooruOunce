@@ -19,6 +19,7 @@
 #include "thumbs.hpp"
 #include "bigview.hpp"
 #include "save.hpp"
+#include "music.hpp"
 #include "sdata.hpp"
 #include "ui.hpp"
 #include "keyboard.hpp"
@@ -310,6 +311,9 @@ static void handle_touch(int px, int py)
     case UI_ABOUT:
         g_about_open = true;
         break;
+    case UI_SOUND:
+        music_toggle();
+        break;
     case UI_CELL:
         if (post >= 0 && post < post_count && post != cursor) {
             cursor = post;
@@ -323,6 +327,10 @@ static void handle_touch(int px, int py)
     case UI_SAVE_SD:
         g_save_prompt = false;
         save_request(cursor, SAVE_DEST_SD);
+        break;
+    case UI_SAVE_AVATAR:
+        g_save_prompt = false;
+        save_request(cursor, SAVE_DEST_AVATAR);
         break;
     case UI_SAVE_ALBUM:
         g_save_prompt = false;
@@ -362,6 +370,10 @@ static void handle_buttons(uint64_t down)
         g_quit = true;
         return;
     }
+    if (down & HidNpadButton_ZL) {
+        music_toggle();
+        return;
+    }
 
     if (g_album_notice) {
         /* first album-save notice: anything dismisses it */
@@ -376,6 +388,9 @@ static void handle_buttons(uint64_t down)
         if (down & HidNpadButton_A) {
             g_save_prompt = false;
             save_request(cursor, SAVE_DEST_SD);
+        } else if (down & HidNpadButton_Y) {
+            g_save_prompt = false;
+            save_request(cursor, SAVE_DEST_AVATAR);
         } else if (down & HidNpadButton_X) {
             g_save_prompt = false;
             save_request(cursor, SAVE_DEST_ALBUM);
@@ -487,6 +502,7 @@ static void teardown(void)
     thumbs_exit();
     bigview_exit();
     save_exit();
+    music_exit();
     sdata_exit();
     net_exit(); /* after every dl_t has been aborted */
     platform_exit();
@@ -510,6 +526,9 @@ int main(void)
     thumbs_init();
     bigview_init();
     save_init();
+    /* Audio is optional: a missing RomFS asset or audren failure must not
+       prevent the browser from starting. */
+    music_init();
 
     /* front page on launch: the 3DS had a title screen for this, but on
        one screen an empty grid is indistinguishable from a broken app,
@@ -536,6 +555,7 @@ int main(void)
         thumbs_update(cursor);
         bigview_pump();
         save_pump();
+        music_pump();
 
         if (save_take_album_notice() && !sdata_album_warn()) {
             sdata_set_album_warn();

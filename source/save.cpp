@@ -25,6 +25,7 @@
 #include "platform.hpp"
 
 #define SAVE_DIR "sdmc:/switch/booruounce"
+#define AVATAR_DIR "sdmc:/avatars/booruounce"
 #define ALBUM_TMP SAVE_DIR "/.album_tmp"
 
 /* "saved!" / "save failed" are a 3s toast, not a sticky state - a message
@@ -71,6 +72,8 @@ void save_init(void)
 {
     mkdir("sdmc:/switch", 0777);
     mkdir(SAVE_DIR, 0777);
+    mkdir("sdmc:/avatars", 0777);
+    mkdir(AVATAR_DIR, 0777);
     capssuInitialize();
 }
 
@@ -116,7 +119,7 @@ uint32_t save_bytes(void)
 /* SD-card target: the untouched original, sanitized filename          */
 /* ------------------------------------------------------------------ */
 
-static void build_sd_path(int post, char* out, int outsz)
+static void build_sd_path(int post, SaveDest dest, char* out, int outsz)
 {
     Post* p = &posts[post];
     const char* img = p->image;
@@ -137,7 +140,8 @@ static void build_sd_path(int post, char* out, int outsz)
         o = snprintf(name, sizeof(name), "%u.dat", p->id);
     name[o] = 0;
 
-    snprintf(out, outsz, SAVE_DIR "/%s", name);
+    const char* dir = dest == SAVE_DEST_AVATAR ? AVATAR_DIR : SAVE_DIR;
+    snprintf(out, outsz, "%s/%s", dir, name);
 }
 
 static void resolve(const char* cand, char* out, int outsz)
@@ -190,11 +194,12 @@ void save_request(int post, SaveDest dest)
     }
     s.path[0] = 0;
 
-    if (dest == SAVE_DEST_SD) {
-        build_sd_path(post, s.path, sizeof(s.path));
+    if (dest == SAVE_DEST_SD || dest == SAVE_DEST_AVATAR) {
+        build_sd_path(post, dest, s.path, sizeof(s.path));
         s.fp = fopen(s.path, "wb");
         if (!s.fp) {
-            set_err("cannot write to " SAVE_DIR);
+            snprintf(s_err, sizeof(s_err), "cannot write to %s",
+                     dest == SAVE_DEST_AVATAR ? AVATAR_DIR : SAVE_DIR);
             s.st = SAVE_ERR;
             mark_done();
             return;

@@ -55,7 +55,8 @@ LDFLAGS	=	-specs=$(DEVKITPRO)/libounce/switch.specs -g $(ARCH) -Wl,-Map,$(notdir
 # must be listed in dependency order: mbedtls -> mbedx509 -> mbedcrypto.
 # -lnx is repeated at the end because libmbedcrypto's entropy pulls in
 # csrngGetRandomBytes from libounce.a, and the first scan is already done.
-LIBS	:= -lnx -lmbedtls -lmbedx509 -lmbedcrypto -lnx
+LIBS	:= -lnx -lmbedtls -lmbedx509 -lmbedcrypto \
+		-lvorbisfile -lvorbis -logg -lm -lnx
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
@@ -96,6 +97,13 @@ export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 ifneq ($(strip $(NO_ICON)),)
 else
 export NROFLAGS += --icon=$(APP_ICON)
+endif
+
+# Embed the original Booru3DS music in the NRO so playback needs no external
+# asset path or network access. NO_ROMFS is available for diagnostic builds.
+ifneq ($(strip $(NO_ROMFS)),)
+else
+export NROFLAGS += --romfsdir=$(CURDIR)/romfs
 endif
 
 ifneq ($(strip $(NO_NACP)),)

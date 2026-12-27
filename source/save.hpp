@@ -1,8 +1,10 @@
-// save.hpp - saving the current post, two ways.
+// save.hpp - saving the current post, three ways.
 //
-//   SAVE_DEST_SD    streams the untouched original to
+//   SAVE_DEST_SD     streams the untouched original to
 //                  sdmc:/switch/booruounce/<name>
-//   SAVE_DEST_ALBUM streams it to a temp file, letterboxes it onto a
+//   SAVE_DEST_AVATAR streams the untouched original to
+//                  sdmc:/avatars/booruounce/<name>
+//   SAVE_DEST_ALBUM  streams it to a temp file, letterboxes it onto a
 //                  1280x720 canvas and hands it to the system album
 //                  via caps:su, with the source URL embedded in the
 //                  album entry's user data.
@@ -14,7 +16,7 @@
 #include <cstdint>
 
 typedef enum { SAVE_IDLE, SAVE_ACTIVE, SAVE_OK, SAVE_ERR } SaveState;
-typedef enum { SAVE_DEST_SD, SAVE_DEST_ALBUM } SaveDest;
+typedef enum { SAVE_DEST_SD, SAVE_DEST_AVATAR, SAVE_DEST_ALBUM } SaveDest;
 
 void save_init(void);
 void save_exit(void);

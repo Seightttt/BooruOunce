@@ -75,6 +75,13 @@ constexpr int THUMB_MAX_DIM = 144;
 constexpr int BOTBAR_Y = 680;
 constexpr int BOTBAR_H = SCREEN_H - BOTBAR_Y; // 40
 
+// Sound control sits at the right end of the bottom bar, leaving the page
+// counter and the existing keyboard hints room to their left.
+constexpr int SND_X = 1180;
+constexpr int SND_Y = BOTBAR_Y + 6;
+constexpr int SND_W = 90;
+constexpr int SND_H = 28;
+
 //--- theme (light, ported from the 3DS ui.c) ----------------------------------
 
 // RGBA8 packed little-endian: byte order R,G,B,A in memory.
