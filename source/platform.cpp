@@ -64,7 +64,11 @@ void platform_exit(void)
 uint32_t* platform_begin(uint32_t* stride)
 {
     s_fb_data = (uint32_t*)framebufferBegin(&s_fb, stride);
-    s_stride = *stride;
+    /* framebufferBegin reports the stride in BYTES; the drawing code
+       indexes a uint32_t* buffer, so store it in pixels. Using the byte
+       value here walks four rows ahead per screen row and runs off the
+       end of the framebuffer (crashed the first full-screen fill). */
+    s_stride = *stride >> 2;
     return s_fb_data;
 }
 
